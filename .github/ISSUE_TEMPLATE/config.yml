@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability or Policy Bypass
+    url: https://github.com/fabmas787/agent-guard/security/advisories/new
+    about: Please report security issues, policy evasion vectors, or audit tampering bugs privately via GitHub Security Advisories.

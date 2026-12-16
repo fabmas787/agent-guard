@@ -1,0 +1,41 @@
+name: Feature Request
+description: Propose a new policy rule, transport, audit backend, or CLI enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What use case or guardrail gap does this feature address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired API, CLI flags, or policy configuration.
+    validations:
+      required: true
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Target Crate
+      options:
+        - agent-guard-core
+        - agent-guard-policies
+        - agent-guard-audit
+        - agent-guard-proxy
+        - Cross-workspace
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Determinism & Security Considerations
+      description: How does this interact with `AGENTS.md` invariants (fail-closed, determinism, `ExecutionPermit`)?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.

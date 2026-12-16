@@ -1,0 +1,59 @@
+name: Bug Report
+description: Report a bug, regression, or unexpected policy/proxy behavior
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Note:** If you are reporting a security vulnerability, policy bypass, or path-traversal escape, please **do not** open a public issue. Use [GitHub Security Advisories](https://github.com/fabmas787/agent-guard/security/advisories/new) instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clear and concise description of what happened.
+    validations:
+      required: true
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Affected Crate / Component
+      options:
+        - agent-guard-core
+        - agent-guard-policies
+        - agent-guard-audit (JSONL)
+        - agent-guard-audit (SQLite / --features sqlite)
+        - agent-guard-proxy (MCP STDIO)
+        - agent-guard-proxy (HTTP JSON-RPC / --features http)
+        - Documentation / CI
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Rust Version & OS
+      description: Output of `rustc --version` and your operating system.
+      placeholder: "rustc 1.89.0, macOS 15 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands, policy snippet (`policies.toml`), and JSON-RPC payload to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What you expected to happen and what actually happened (including error output).
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I confirmed this is not a security vulnerability or policy bypass
+          required: true

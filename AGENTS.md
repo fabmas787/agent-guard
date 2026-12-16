@@ -51,7 +51,7 @@ Per metadati, payload canonici e tracce si devono impiegare strutture ordinate (
 
 ### Invariante 3 — Zero `unwrap()` e Zero `expect()` (Inclusi i Test)
 
-In tutto il workspace (`edition = "2024"`, MSRV Rust >= 1.85) è vietato l'uso di `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `unreachable!()` e di indicizzazioni potenzialmente panicking (`slice[i]`). Ogni errore deve essere propagato e gestito esplicitamente.
+In tutto il workspace (`edition = "2024"`, MSRV Rust >= 1.89) è vietato l'uso di `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `unreachable!()` e di indicizzazioni potenzialmente panicking (`slice[i]`). Ogni errore deve essere propagato e gestito esplicitamente.
 
 Questa invariante è applicata meccanicamente a **tutti i target, inclusi i test** (`--all-targets`), tramite `[workspace.lints]` nel `Cargo.toml` root ed ereditata da tutti i crate con `[lints] workspace = true`:
 

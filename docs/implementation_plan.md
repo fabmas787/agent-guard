@@ -1,5 +1,7 @@
 # Implementation Plan: `agent-guard`
 
+> **Note:** Historical architecture and Phase 1 implementation plan. Phases 1–3 as well as `SqliteAuditSink` (`sqlite` feature), HTTP JSON-RPC (`http` feature), and GitHub Actions CI are already implemented; see [README.md](../README.md) for current project status and usage.
+
 ## Overview
 
 `agent-guard` è un execution proxy deterministico e guardrail engine in Rust progettato per intercettare le richieste di invocazione tool provenienti da AI Agent prima che possano produrre qualsiasi side-effect sul sistema ospite.
@@ -100,7 +102,7 @@ flowchart TD
 7. **Zero `unwrap`/`expect`/`panic`/`unsafe` a livello di workspace**:
    * `[workspace.lints]` impone `unsafe_code = "forbid"` e `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented`, `dbg_macro` a `"deny"`, ereditati da ogni crate (inclusi i test, dove si usa `Result<(), Box<dyn std::error::Error>>`).
 8. **Toolchain ed Edition**:
-   * Si adotta `edition = "2024"` (richiede Rust $\ge$ 1.85). Prima del Task 1.1, verificare la versione reale installata con `rustc --version` e `cargo --version`.
+   * Si adotta `edition = "2024"` (richiede Rust $\ge$ 1.89). Prima del Task 1.1, verificare la versione reale installata con `rustc --version` e `cargo --version`.
 
 ---
 
@@ -134,15 +136,15 @@ Verificare la toolchain locale (`rustc --version`), creare il `Cargo.toml` root 
 
 **Acceptance criteria:**
 
-* \[ \] `Cargo.toml` root configura `resolver = "2"`, `members = ["crates/*"]` e tutti i lint di sicurezza definiti in `AGENTS.md`.
-* \[ \] `crates/core/Cargo.toml` eredita `[lints] workspace = true` e non dichiara dipendenze async, di rete o di filesystem.
-* \[ \] `crates/core/src/lib.rs` compila senza warning.
+* [x] `Cargo.toml` root configura `resolver = "2"`, `members = ["crates/*"]` e tutti i lint di sicurezza definiti in `AGENTS.md`.
+* [x] `crates/core/Cargo.toml` eredita `[lints] workspace = true` e non dichiara dipendenze async, di rete o di filesystem.
+* [x] `crates/core/src/lib.rs` compila senza warning.
 
 **Verification:**
 
-* \[ \] `rustc --version` confermato $\ge$ 1.85
-* \[ \] `cargo check --workspace`
-* \[ \] `cargo clippy --workspace --all-targets -- -D warnings`
+* [x] `rustc --version` confermato $\ge$ 1.89
+* [x] `cargo check --workspace`
+* [x] `cargo clippy --workspace --all-targets -- -D warnings`
 
 **Files likely touched:** `Cargo.toml`, `crates/core/Cargo.toml`, `crates/core/src/lib.rs`
 
@@ -154,14 +156,14 @@ Implementare gli errori tipizzati in `CoreError` (`thiserror`), il trait `Clock`
 
 **Acceptance criteria:**
 
-* \[ \] `ToolRequest`, `PolicyContext` e `PolicyDecision` supportano round-trip `serde` senza perdita di informazione.
-* \[ \] `Clock` fornisce il timestamp deterministico in nanosecondi UTC senza accedere a `SystemTime::now()` dentro `core`; `FixedClock` permette avanzamento controllato nei test e nel replay.
-* \[ \] Zero usi di `unwrap`, `expect`, `panic` o `HashMap` nei modelli esposti.
+* [x] `ToolRequest`, `PolicyContext` e `PolicyDecision` supportano round-trip `serde` senza perdita di informazione.
+* [x] `Clock` fornisce il timestamp deterministico in nanosecondi UTC senza accedere a `SystemTime::now()` dentro `core`; `FixedClock` permette avanzamento controllato nei test e nel replay.
+* [x] Zero usi di `unwrap`, `expect`, `panic` o `HashMap` nei modelli esposti.
 
 **Verification:**
 
-* \[ \] `cargo check -p agent-guard-core`
-* \[ \] `cargo clippy -p agent-guard-core --all-targets -- -D warnings`
+* [x] `cargo check -p agent-guard-core`
+* [x] `cargo clippy -p agent-guard-core --all-targets -- -D warnings`
 
 **Files likely touched:** `crates/core/src/error.rs`, `crates/core/src/clock.rs`, `crates/core/src/request.rs`, `crates/core/src/decision.rs`
 
@@ -173,14 +175,14 @@ Implementare `ExecutionPermit` come capability affine (nessuna derivazione di `C
 
 **Acceptance criteria:**
 
-* \[ \] `ExecutionPermit` non può essere istanziato, clonato o deserializzato da crate esterni a `agent-guard-core`.
-* \[ \] `ExecutionTrace::compute_canonical_digest()` produce un hash SHA-256 esadecimale deterministico identico anche quando le chiavi di oggetti JSON annidati vengono fornite in ordine diverso.
-* \[ \] `ExecutionTrace` include `schema_version`, `timestamp_ns`, `request`, `decision`, `rule_hits` e `canonical_digest`.
+* [x] `ExecutionPermit` non può essere istanziato, clonato o deserializzato da crate esterni a `agent-guard-core`.
+* [x] `ExecutionTrace::compute_canonical_digest()` produce un hash SHA-256 esadecimale deterministico identico anche quando le chiavi di oggetti JSON annidati vengono fornite in ordine diverso.
+* [x] `ExecutionTrace` include `schema_version`, `timestamp_ns`, `request`, `decision`, `rule_hits` e `canonical_digest`.
 
 **Verification:**
 
-* \[ \] `cargo check -p agent-guard-core`
-* \[ \] `cargo clippy -p agent-guard-core --all-targets -- -D warnings`
+* [x] `cargo check -p agent-guard-core`
+* [x] `cargo clippy -p agent-guard-core --all-targets -- -D warnings`
 
 **Files likely touched:** `crates/core/src/permit.rs`, `crates/core/src/trace.rs`
 
@@ -188,9 +190,9 @@ Implementare `ExecutionPermit` come capability affine (nessuna derivazione di `C
 
 ### Checkpoint 1A: Dopo Task 1.1–1.3
 
-* \[ \] `cargo test -p agent-guard-core` compila ed esegue senza errori
-* \[ \] `cargo clippy --workspace --all-targets -- -D warnings` passa a zero warning
-* \[ \] Verifica che `ExecutionPermit` non esponga costruttori pubblici o `Clone`
+* [x] `cargo test -p agent-guard-core` compila ed esegue senza errori
+* [x] `cargo clippy --workspace --all-targets -- -D warnings` passa a zero warning
+* [x] Verifica che `ExecutionPermit` non esponga costruttori pubblici o `Clone`
 
 ---
 
@@ -204,16 +206,16 @@ Definire:
 
 **Acceptance criteria:**
 
-* \[ \] `PolicyEngine::evaluate` è sincrono, puro e deterministico (accetta `&dyn Clock`).
-* \[ \] Qualsiasi `RuleVerdict::Deny` produce `DecisionKind::Deny` e `permit = None`, anche in presenza di precedenti `RuleVerdict::Allow`.
-* \[ \] Un errore restituito da una regola (`Err(...)`) viene convertito in `DecisionKind::Deny` (`ReasonCode::RuleEvaluationError`) senza propagare panic né rilasciare `ExecutionPermit`.
-* \[ \] Regole vuote o tutte `Abstain` producono `DecisionKind::Deny` (`ReasonCode::DefaultDenyNoMatchingRule`).
-* \[ \] `RequireApproval` non rilascia mai `ExecutionPermit` direttamente da `evaluate()`.
+* [x] `PolicyEngine::evaluate` è sincrono, puro e deterministico (accetta `&dyn Clock`).
+* [x] Qualsiasi `RuleVerdict::Deny` produce `DecisionKind::Deny` e `permit = None`, anche in presenza di precedenti `RuleVerdict::Allow`.
+* [x] Un errore restituito da una regola (`Err(...)`) viene convertito in `DecisionKind::Deny` (`ReasonCode::RuleEvaluationError`) senza propagare panic né rilasciare `ExecutionPermit`.
+* [x] Regole vuote o tutte `Abstain` producono `DecisionKind::Deny` (`ReasonCode::DefaultDenyNoMatchingRule`).
+* [x] `RequireApproval` non rilascia mai `ExecutionPermit` direttamente da `evaluate()`.
 
 **Verification:**
 
-* \[ \] `cargo check -p agent-guard-core`
-* \[ \] `cargo clippy -p agent-guard-core --all-targets -- -D warnings`
+* [x] `cargo check -p agent-guard-core`
+* [x] `cargo clippy -p agent-guard-core --all-targets -- -D warnings`
 
 **Files likely touched:** `crates/core/src/rule.rs`, `crates/core/src/engine.rs`, `crates/core/src/traits.rs`, `crates/core/src/lib.rs`
 
@@ -225,14 +227,14 @@ Scrivere le suite di integration test per validare tutte le invarianti della Fas
 
 **Acceptance criteria:**
 
-* \[ \] Copertura completa di tutti i rami decisionali di `PolicyEngine`.
-* \[ \] Test espliciti che dimostrano l'identità del `canonical_digest` su `ToolRequest` con payload JSON aventi chiavi in ordine permutato.
-* \[ \] Zero `unwrap()` / `expect()` / indexing diretto nei test (uso di `Result<(), Box<dyn std::error::Error>>`).
+* [x] Copertura completa di tutti i rami decisionali di `PolicyEngine`.
+* [x] Test espliciti che dimostrano l'identità del `canonical_digest` su `ToolRequest` con payload JSON aventi chiavi in ordine permutato.
+* [x] Zero `unwrap()` / `expect()` / indexing diretto nei test (uso di `Result<(), Box<dyn std::error::Error>>`).
 
 **Verification:**
 
-* \[ \] `cargo test -p agent-guard-core`
-* \[ \] `cargo clippy --workspace --all-targets -- -D warnings`
+* [x] `cargo test -p agent-guard-core`
+* [x] `cargo clippy --workspace --all-targets -- -D warnings`
 
 **Files likely touched:** `crates/core/tests/engine_invariants.rs`, `crates/core/tests/trace_determinism.rs`
 
@@ -240,10 +242,10 @@ Scrivere le suite di integration test per validare tutte le invarianti della Fas
 
 ### Checkpoint 1B: Completamento MVP Fase 1
 
-* \[ \] `cargo fmt --all -- --check` passa
-* \[ \] `cargo clippy --workspace --all-targets -- -D warnings` passa
-* \[ \] `cargo test --workspace` passa al 100%
-* \[ \] Revisione umana completata prima di avviare la Fase 2
+* [x] `cargo fmt --all -- --check` passa
+* [x] `cargo clippy --workspace --all-targets -- -D warnings` passa
+* [x] `cargo test --workspace` passa al 100%
+* [x] Revisione umana completata prima di avviare la Fase 2
 
 ---
 
@@ -257,7 +259,7 @@ Scrivere le suite di integration test per validare tutte le invarianti della Fas
 
 ## Decisioni Confermate per l'Avvio
 
-1. **Edition:** `edition = "2024"` (previa verifica `rustc --version >= 1.85`).
+1. **Edition:** `edition = "2024"` (previa verifica `rustc --version >= 1.89`).
 2. **Semantica default:** `default-deny` (`fail-closed`).
 3. **Trasporto prioritario Fase 4:** **MCP STDIO** prima di HTTP JSON-RPC (`axum`).
 4. **Backend Audit Fase 3:** **JSONL con hash-chain** di default, **SQLite** dietro feature flag `sqlite`.

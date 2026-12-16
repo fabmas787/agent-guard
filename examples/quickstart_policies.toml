@@ -1,0 +1,45 @@
+# Ready-to-run policy configuration for the agent-guard Quickstart demo.
+# Workspace and allowed root point to `/tmp/agent-guard-demo`.
+
+[[rules]]
+type = "tool_list"
+id = "quickstart-tool-list"
+allowlist = [
+  "read_file",
+  "list_dir",
+  "run_command",
+]
+denylist = [
+  "rm_rf",
+  "format_disk",
+]
+require_approval = [
+  "write_file",
+]
+case_insensitive = true
+
+[[rules]]
+type = "arg_matcher"
+id = "quickstart-arg-guard"
+tool_patterns = ["run_command"]
+inspect_shell_fields = ["cmd", "command"]
+denied_commands = ["rm", "curl", "wget"]
+block_shell_metacharacters = true
+max_json_depth = 16
+max_value_bytes = 32768
+
+[[rules]]
+type = "path_traversal"
+id = "quickstart-path-jail"
+tool_patterns = ["read_file", "write_file", "list_dir"]
+allowed_roots = ["/tmp/agent-guard-demo"]
+max_decode_passes = 4
+max_json_depth = 16
+
+[[rules]]
+type = "rate_budget"
+id = "quickstart-rate-budget"
+window_ns = 60000000000
+max_calls_per_window = 120
+default_cost_per_call = 1
+scope = "per_actor"
