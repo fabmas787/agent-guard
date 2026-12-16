@@ -8,6 +8,8 @@ use agent_guard_proxy::{
     GuardPipeline, McpProxyConfig, RuntimePathVerifier, SystemClock, TerminalApprovalProvider,
     run_mcp_stdio_proxy,
 };
+#[cfg(feature = "http")]
+use agent_guard_proxy::{HttpProxyConfig, run_http_jsonrpc_proxy};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tokio::io::{BufReader, stdin, stdout};
@@ -68,6 +70,55 @@ enum Commands {
         /// Child MCP server command and arguments (passed after `--`).
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+
+    /// Start the HTTP JSON-RPC 2.0 proxy gating `tools/call` requests against a policy file.
+    #[cfg(feature = "http")]
+    ProxyHttp {
+        /// Path to the `policies.toml` file.
+        #[arg(long)]
+        policy: PathBuf,
+
+        /// Path to the append-only audit log (JSONL, or SQLite with `--sqlite`).
+        #[arg(long)]
+        audit: PathBuf,
+
+        /// Listen address for the HTTP JSON-RPC server.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: String,
+
+        /// Upstream HTTP JSON-RPC endpoint URL.
+        #[arg(long)]
+        upstream: String,
+
+        /// Workspace root used for resolving relative paths.
+        #[arg(long)]
+        workspace_root: Option<PathBuf>,
+
+        /// Allowed filesystem root(s) verified at runtime anti-TOCTOU stage.
+        #[arg(long = "allowed-root")]
+        allowed_roots: Vec<PathBuf>,
+
+        /// Policy evaluation environment name.
+        #[arg(long, default_value = "local")]
+        environment: String,
+
+        /// Actor / agent identifier recorded in traces.
+        #[arg(long, default_value = "http-client")]
+        agent_id: String,
+
+        /// Prompt interactively on `/dev/tty` when a rule returns `RequireApproval`.
+        #[arg(long, default_value_t = false)]
+        interactive_approval: bool,
+
+        /// Call `sync_data()` on every audit entry append.
+        #[arg(long, default_value_t = false)]
+        fsync: bool,
+
+        /// Use SQLite (`SqliteAuditSink`) instead of JSONL for the audit log.
+        #[cfg(feature = "sqlite")]
+        #[arg(long, default_value_t = false)]
+        sqlite: bool,
     },
 
     /// Verify and deterministically replay a JSONL (or SQLite with `--sqlite`) audit log against a policy file.
@@ -171,6 +222,67 @@ async fn main() -> anyhow::Result<()> {
                 config,
             )
             .await?;
+        }
+        #[cfg(feature = "http")]
+        Commands::ProxyHttp {
+            policy,
+            audit,
+            listen,
+            upstream,
+            workspace_root,
+            mut allowed_roots,
+            environment,
+            agent_id,
+            interactive_approval,
+            fsync,
+            #[cfg(feature = "sqlite")]
+            sqlite,
+        } => {
+            if allowed_roots.is_empty()
+                && let Some(ws) = &workspace_root
+            {
+                allowed_roots.push(ws.clone());
+            }
+
+            let source = LocalTomlPolicySource::from_file(&policy)
+                .with_context(|| format!("failed to load policy `{}`", policy.display()))?;
+            let engine =
+                PolicyEngine::from_source(&source, EvaluationStrategy::ShortCircuitOnDeny)?;
+            let sink: Arc<dyn AuditSink> = open_audit_sink(
+                &audit,
+                fsync,
+                #[cfg(feature = "sqlite")]
+                sqlite,
+            )?;
+            let clock = Arc::new(SystemClock::new());
+            let approval_provider: Arc<dyn ApprovalProvider> = if interactive_approval {
+                Arc::new(TerminalApprovalProvider::tty("local-operator"))
+            } else {
+                Arc::new(TerminalApprovalProvider::non_interactive())
+            };
+
+            let (path_tool_patterns, path_fields) = source.runtime_path_scope();
+            let verifier = Arc::new(
+                RuntimePathVerifier::new(&allowed_roots)?
+                    .with_tool_patterns(&path_tool_patterns)?
+                    .with_path_fields(path_fields),
+            );
+            let pipeline = Arc::new(GuardPipeline::new(
+                engine,
+                sink,
+                clock,
+                Some(approval_provider),
+            ));
+
+            let mut config = HttpProxyConfig::new(upstream);
+            config.workspace_root = workspace_root;
+            config.environment = environment;
+            config.agent_id = agent_id;
+
+            let listener = tokio::net::TcpListener::bind(&listen)
+                .await
+                .with_context(|| format!("failed to bind HTTP proxy on `{listen}`"))?;
+            run_http_jsonrpc_proxy(listener, pipeline, verifier, config).await?;
         }
         Commands::Replay {
             policy,

@@ -99,3 +99,62 @@ impl GuardedExecutor for ForwardingExecutor {
         Ok(())
     }
 }
+
+/// Compile-time guarded executor for HTTP JSON-RPC requests that emits a `ValidatedToolCall`
+/// only after consuming an `ExecutionPermit` and verifying runtime filesystem paths.
+#[cfg(feature = "http")]
+pub struct ToolCallGateExecutor {
+    verifier: Arc<RuntimePathVerifier>,
+    workspace_root: Option<PathBuf>,
+    raw_frame: String,
+    tx: std::sync::mpsc::SyncSender<ValidatedToolCall>,
+}
+
+#[cfg(feature = "http")]
+impl ToolCallGateExecutor {
+    #[must_use]
+    pub fn new(
+        verifier: Arc<RuntimePathVerifier>,
+        workspace_root: Option<PathBuf>,
+        raw_frame: String,
+        tx: std::sync::mpsc::SyncSender<ValidatedToolCall>,
+    ) -> Self {
+        Self {
+            verifier,
+            workspace_root,
+            raw_frame,
+            tx,
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+impl GuardedExecutor for ToolCallGateExecutor {
+    type Output = ();
+    type Error = anyhow::Error;
+
+    fn execute(
+        &self,
+        permit: ExecutionPermit,
+        req: &ToolRequest,
+    ) -> Result<Self::Output, Self::Error> {
+        if permit.request_id() != &req.id {
+            bail!(
+                "ExecutionPermit request_id `{}` does not match ToolRequest `{}`",
+                permit.request_id(),
+                req.id
+            );
+        }
+
+        self.verifier
+            .verify_request_paths(req, self.workspace_root.as_deref())?;
+
+        // `permit` is consumed here by value before emitting `ValidatedToolCall`.
+        drop(permit);
+        self.tx
+            .try_send(ValidatedToolCall::new(self.raw_frame.clone()))
+            .map_err(|_| anyhow::anyhow!("validated tool-call gate channel unavailable"))?;
+
+        Ok(())
+    }
+}

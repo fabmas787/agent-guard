@@ -10,6 +10,7 @@ workspace = true
 
 [features]
 default = []
+http = ["dep:axum", "dep:reqwest", "tokio/net"]
 sqlite = ["agent-guard-audit/sqlite"]
 
 [[bin]]
@@ -21,7 +22,9 @@ agent-guard-audit.workspace = true
 agent-guard-core.workspace = true
 agent-guard-policies.workspace = true
 anyhow.workspace = true
+axum = { workspace = true, optional = true }
 clap.workspace = true
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

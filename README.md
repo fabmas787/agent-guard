@@ -24,15 +24,15 @@ Architectural invariants and contribution rules are defined in [AGENTS.md](AGENT
 
 * `crates/core` (`agent-guard-core`) — Domain models (`ToolRequest`, `PolicyDecision`, `ExecutionTrace`), `PolicyRule` and `PolicyEngine` traits, single-use `ExecutionPermit`, `ApprovalChallenge`/`ApprovalReceipt`, and extension traits (`PolicySource`, `ApprovalProvider`, `GuardedExecutor`). Kept free of I/O, network, and wall-clock dependencies for pure, deterministic testing.
 * `crates/policies` (`agent-guard-policies`) — Deterministic rules (`ToolListRule`, `ArgMatcherRule`, `PathTraversalGuardRule`, `RateBudgetRule`) and `LocalTomlPolicySource` loaded from declarative configuration (see [configs/policies.toml](configs/policies.toml)).
-* `crates/audit` (`agent-guard-audit`) — Append-only `JsonlAuditSink` (SHA-256 hash chain) and deterministic `ReplayEngine` to re-evaluate recorded traces against policy rules.
-* `crates/proxy` (`agent-guard-proxy`) — `agent-guard` CLI binary orchestrating policy evaluation, TOCTOU-safe runtime path verification (`RuntimePathVerifier`), `TerminalApprovalProvider`, guarded MCP STDIO proxying, and audit replay.
+* `crates/audit` (`agent-guard-audit`) — Append-only `JsonlAuditSink` (SHA-256 hash chain), optional `SqliteAuditSink` (`sqlite` feature, WAL mode + immutability triggers), and deterministic `ReplayEngine` to re-evaluate recorded traces against policy rules.
+* `crates/proxy` (`agent-guard-proxy`) — `agent-guard` CLI binary orchestrating policy evaluation, TOCTOU-safe runtime path verification (`RuntimePathVerifier`), `TerminalApprovalProvider`, guarded MCP STDIO and optional HTTP JSON-RPC (`http` feature) proxying, and audit replay.
 * `configs/` — Example policy configuration ([configs/policies.toml](configs/policies.toml)).
 
 ---
 
 ## Project Status
 
-The core workspace (`agent-guard-core`, `agent-guard-policies`, `agent-guard-audit`, and the `agent-guard` MCP STDIO proxy and `replay` CLI in `agent-guard-proxy`) is implemented and verified against the workspace test suite. Optional backends and extended governance workflows remain on the roadmap.
+All four workspace crates (`agent-guard-core`, `agent-guard-policies`, `agent-guard-audit`, `agent-guard-proxy`)—including optional `SqliteAuditSink` (`--features sqlite`) and HTTP JSON-RPC proxy (`--features http`)—are implemented and verified with GitHub Actions CI.
 
 ---
 
@@ -43,6 +43,11 @@ cargo fmt --all -- --check
 cargo check --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Include optional SQLite audit and HTTP JSON-RPC transport features
+cargo check --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 ```
 
 ---
@@ -60,7 +65,19 @@ cargo run -p agent-guard-proxy -- proxy \
   -- /path/to/mcp-server --stdio
 ```
 
-Pass `--interactive-approval` to prompt on `/dev/tty` when a rule returns `RequireApproval`, and `--fsync` to flush each audit record to disk.
+Pass `--interactive-approval` to prompt on `/dev/tty` when a rule returns `RequireApproval`, `--fsync` to flush each audit record to disk, and `--sqlite` (when built with `--features sqlite`) to persist to a SQLite database instead of JSONL.
+
+### Start the HTTP JSON-RPC Proxy
+
+```bash
+cargo run -p agent-guard-proxy --features http -- proxy-http \
+  --policy configs/policies.toml \
+  --audit ./audit.jsonl \
+  --listen 127.0.0.1:8080 \
+  --upstream http://127.0.0.1:9000/rpc \
+  --workspace-root /workspace \
+  --allowed-root /workspace
+```
 
 ### Verify and Replay an Audit Log
 
@@ -70,7 +87,7 @@ cargo run -p agent-guard-proxy -- replay \
   --audit ./audit.jsonl
 ```
 
-Pass `--json` for a structured report; the command exits with a non-zero status code if hash-chain tampering or policy drift is detected.
+Pass `--sqlite` (with `--features sqlite`) to replay a SQLite audit database, and `--json` for a structured report; the command exits with a non-zero status code if hash-chain tampering or policy drift is detected.
 
 ---
 
@@ -79,7 +96,7 @@ Pass `--json` for a structured report; the command exits with a non-zero status 
 * **Phase 1 (Complete):** Core domain models, affine `ExecutionPermit`, deterministic `PolicyEngine`, and invariant/determinism test suites.
 * **Phase 2 (Complete):** Deterministic policy rules (`ToolListRule`, `ArgMatcherRule`, `PathTraversalGuardRule`, `RateBudgetRule`), `LocalTomlPolicySource`, and evasion tests.
 * **Phase 3 (Complete):** Append-only `JsonlAuditSink` with SHA-256 hash chain, `ReplayEngine`, MCP STDIO proxy, and runtime anti-TOCTOU path verification.
-* **Phase 4 (Planned):** Optional `SqliteAuditSink` (`sqlite` feature), HTTP JSON-RPC transport (`http` feature), async human-in-the-loop approvals, and centralized policy distribution.
+* **Phase 4 (Complete / Ongoing):** `SqliteAuditSink` (`sqlite` feature), HTTP JSON-RPC transport (`http` feature), and GitHub Actions CI. Future extensions: async human-in-the-loop approvals and centralized policy distribution.
 
 ---
 
