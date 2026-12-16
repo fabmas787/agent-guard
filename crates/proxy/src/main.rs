@@ -60,20 +60,30 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         fsync: bool,
 
+        /// Use SQLite (`SqliteAuditSink`) instead of JSONL for the audit log.
+        #[cfg(feature = "sqlite")]
+        #[arg(long, default_value_t = false)]
+        sqlite: bool,
+
         /// Child MCP server command and arguments (passed after `--`).
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
 
-    /// Verify and deterministically replay a JSONL audit log against a policy file.
+    /// Verify and deterministically replay a JSONL (or SQLite with `--sqlite`) audit log against a policy file.
     Replay {
         /// Path to the `policies.toml` file.
         #[arg(long)]
         policy: PathBuf,
 
-        /// Path to the JSONL audit log to verify and replay.
+        /// Path to the audit log to verify and replay.
         #[arg(long)]
         audit: PathBuf,
+
+        /// Replay a SQLite audit database instead of a JSONL file.
+        #[cfg(feature = "sqlite")]
+        #[arg(long, default_value_t = false)]
+        sqlite: bool,
 
         /// Emit machine-readable JSON report.
         #[arg(long, default_value_t = false)]
@@ -101,6 +111,8 @@ async fn main() -> anyhow::Result<()> {
             agent_id,
             interactive_approval,
             fsync,
+            #[cfg(feature = "sqlite")]
+            sqlite,
             command,
         } => {
             let Some((child_cmd, child_args)) = command.split_first() else {
@@ -117,7 +129,12 @@ async fn main() -> anyhow::Result<()> {
                 .with_context(|| format!("failed to load policy `{}`", policy.display()))?;
             let engine =
                 PolicyEngine::from_source(&source, EvaluationStrategy::ShortCircuitOnDeny)?;
-            let sink: Arc<dyn AuditSink> = Arc::new(JsonlAuditSink::open(&audit, fsync)?);
+            let sink: Arc<dyn AuditSink> = open_audit_sink(
+                &audit,
+                fsync,
+                #[cfg(feature = "sqlite")]
+                sqlite,
+            )?;
             let clock = Arc::new(SystemClock::new());
             let approval_provider: Arc<dyn ApprovalProvider> = if interactive_approval {
                 Arc::new(TerminalApprovalProvider::tty("local-operator"))
@@ -158,12 +175,21 @@ async fn main() -> anyhow::Result<()> {
         Commands::Replay {
             policy,
             audit,
+            #[cfg(feature = "sqlite")]
+            sqlite,
             json: json_output,
         } => {
             let source = LocalTomlPolicySource::from_file(&policy)
                 .with_context(|| format!("failed to load policy `{}`", policy.display()))?;
             let engine =
                 PolicyEngine::from_source(&source, EvaluationStrategy::ShortCircuitOnDeny)?;
+            #[cfg(feature = "sqlite")]
+            let report = if sqlite {
+                ReplayEngine::replay_sqlite_file(&engine, &audit)?
+            } else {
+                ReplayEngine::replay_jsonl_file(&engine, &audit)?
+            };
+            #[cfg(not(feature = "sqlite"))]
             let report = ReplayEngine::replay_jsonl_file(&engine, &audit)?;
 
             if json_output {
@@ -184,4 +210,18 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn open_audit_sink(
+    audit: &std::path::Path,
+    fsync: bool,
+    #[cfg(feature = "sqlite")] sqlite: bool,
+) -> anyhow::Result<Arc<dyn AuditSink>> {
+    #[cfg(feature = "sqlite")]
+    if sqlite {
+        return Ok(Arc::new(agent_guard_audit::SqliteAuditSink::open(
+            audit, fsync,
+        )?));
+    }
+    Ok(Arc::new(JsonlAuditSink::open(audit, fsync)?))
 }

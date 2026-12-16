@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+sqlite = ["agent-guard-audit/sqlite"]
+
 [[bin]]
 name = "agent-guard"
 path = "src/main.rs"

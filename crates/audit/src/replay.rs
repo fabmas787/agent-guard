@@ -147,4 +147,17 @@ impl ReplayEngine {
         })?;
         Ok(acc.into_report())
     }
+
+    /// Streams a SQLite audit database in O(1) memory, verifies integrity, and replays entries.
+    #[cfg(feature = "sqlite")]
+    pub fn replay_sqlite_file(
+        engine: &PolicyEngine,
+        path: impl AsRef<Path>,
+    ) -> Result<ReplayReport, AuditError> {
+        let mut acc = ReplayAccumulator::new();
+        crate::sqlite::scan_and_verify_sqlite(path.as_ref(), |entry| {
+            acc.process_entry(engine, entry)
+        })?;
+        Ok(acc.into_report())
+    }
 }

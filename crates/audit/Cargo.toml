@@ -8,9 +8,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 agent-guard-core.workspace = true
 hex.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
