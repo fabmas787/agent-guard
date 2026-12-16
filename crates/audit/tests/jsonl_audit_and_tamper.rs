@@ -1,0 +1,177 @@
+use std::fs;
+
+use agent_guard_audit::{AuditError, AuditSink, GENESIS_HASH, JsonlAuditSink, verify_chain};
+use agent_guard_core::{
+    ActorContext, EvaluationStrategy, FixedClock, PolicyContext, PolicyEngine, RequestId,
+    RuleVerdict, ToolRequest,
+};
+use agent_guard_policies::ToolListRule;
+use serde_json::json;
+use tempfile::tempdir;
+
+fn build_engine() -> Result<PolicyEngine, Box<dyn std::error::Error>> {
+    let rule = ToolListRule::new(
+        "tools",
+        &["fs_read".to_owned()],
+        &["rm".to_owned()],
+        &[],
+        true,
+    )?;
+    Ok(PolicyEngine::new(
+        vec![Box::new(rule)],
+        EvaluationStrategy::ShortCircuitOnDeny,
+    ))
+}
+
+fn eval_trace(
+    engine: &PolicyEngine,
+    id: &str,
+    tool: &str,
+    ts_ns: i64,
+) -> Result<agent_guard_core::ExecutionTrace, Box<dyn std::error::Error>> {
+    let clock = FixedClock::new(ts_ns);
+    let req = ToolRequest::new(
+        RequestId::new(id),
+        tool,
+        json!({"path": "/workspace/a.txt"}),
+        ActorContext::new("agent"),
+    );
+    let ctx = PolicyContext::new("prod");
+    Ok(engine.evaluate(&req, &ctx, &clock)?.trace)
+}
+
+#[test]
+fn jsonl_sink_appends_verifies_and_resumes_chain() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let log_path = dir.path().join("audit.jsonl");
+    let engine = build_engine()?;
+
+    {
+        let sink = JsonlAuditSink::open(&log_path, false)?;
+        let e0 = sink.append(&eval_trace(&engine, "r0", "fs_read", 1_000)?)?;
+        let e1 = sink.append(&eval_trace(&engine, "r1", "rm", 2_000)?)?;
+        sink.flush()?;
+
+        assert_eq!(e0.sequence, 0);
+        assert_eq!(e0.prev_hash, GENESIS_HASH);
+        assert_eq!(e1.sequence, 1);
+        assert_eq!(e1.prev_hash, e0.entry_hash);
+    }
+
+    // Reopen existing file and append a third entry.
+    {
+        let sink = JsonlAuditSink::open(&log_path, true)?;
+        let e2 = sink.append(&eval_trace(&engine, "r2", "fs_read", 3_000)?)?;
+        assert_eq!(e2.sequence, 2);
+    }
+
+    let count = JsonlAuditSink::verify_file(&log_path)?;
+    assert_eq!(count, 3);
+    Ok(())
+}
+
+#[test]
+fn jsonl_tamper_detection_catches_modification_deletion_reordering_and_corruption()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let log_path = dir.path().join("audit.jsonl");
+    let engine = build_engine()?;
+
+    let sink = JsonlAuditSink::open(&log_path, false)?;
+    sink.append(&eval_trace(&engine, "r0", "fs_read", 1_000)?)?;
+    sink.append(&eval_trace(&engine, "r1", "fs_read", 2_000)?)?;
+    sink.append(&eval_trace(&engine, "r2", "rm", 3_000)?)?;
+    sink.flush()?;
+
+    let original_content = fs::read_to_string(&log_path)?;
+    let lines: Vec<&str> = original_content.lines().collect();
+    assert_eq!(lines.len(), 3);
+
+    // 1. Tamper tool_name inside entry 1 -> entry_hash / trace digest mismatch.
+    let tampered_line = original_content.replacen("\"r1\"", "\"rX\"", 1);
+    let tampered_path = dir.path().join("tampered_field.jsonl");
+    fs::write(&tampered_path, tampered_line)?;
+    assert!(matches!(
+        JsonlAuditSink::verify_file(&tampered_path),
+        Err(AuditError::TraceDigestMismatch { sequence: 1, .. })
+    ));
+    // Opening a tampered file must fail closed.
+    assert!(JsonlAuditSink::open(&tampered_path, false).is_err());
+
+    // 2. Delete middle line -> sequence gap / chain break.
+    let first = lines.first().ok_or("missing line 0")?;
+    let third = lines.get(2).ok_or("missing line 2")?;
+    let deleted_path = dir.path().join("deleted.jsonl");
+    fs::write(&deleted_path, format!("{first}\n{third}\n"))?;
+    assert!(matches!(
+        JsonlAuditSink::verify_file(&deleted_path),
+        Err(AuditError::ChainIntegrity { .. })
+    ));
+
+    // 3. Reorder lines -> chain break.
+    let second = lines.get(1).ok_or("missing line 1")?;
+    let reordered_path = dir.path().join("reordered.jsonl");
+    fs::write(&reordered_path, format!("{second}\n{first}\n{third}\n"))?;
+    assert!(matches!(
+        JsonlAuditSink::verify_file(&reordered_path),
+        Err(AuditError::ChainIntegrity { .. })
+    ));
+
+    // 4. Corrupted JSON line -> serialization error.
+    let corrupt_path = dir.path().join("corrupt.jsonl");
+    fs::write(&corrupt_path, format!("{first}\n{{not-valid-json\n"))?;
+    assert!(matches!(
+        JsonlAuditSink::verify_file(&corrupt_path),
+        Err(AuditError::Serialization { .. })
+    ));
+
+    // 5. Verify in-memory `verify_chain` rejects empty prev_hash.
+    let mut entries = JsonlAuditSink::read_entries(&log_path)?;
+    if let Some(entry0) = entries.first_mut() {
+        entry0.trace.decision.reason = "tampered reason".to_owned();
+    }
+    assert!(matches!(
+        verify_chain(&entries),
+        Err(AuditError::ChainIntegrity { sequence: 0, .. })
+    ));
+
+    let _ = RuleVerdict::Abstain;
+    Ok(())
+}
+
+#[test]
+fn jsonl_concurrent_sinks_maintain_contiguous_hash_chain() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempdir()?;
+    let log_path = dir.path().join("concurrent.jsonl");
+
+    // Pre-create empty file so both threads open the same audit log concurrently.
+    let _initial = JsonlAuditSink::open(&log_path, false)?;
+
+    let mut handles = Vec::new();
+    for worker in 0..2u32 {
+        let path = log_path.clone();
+        handles.push(std::thread::spawn(move || -> Result<(), String> {
+            let engine = build_engine().map_err(|e| e.to_string())?;
+            let sink = JsonlAuditSink::open(&path, false).map_err(|e| e.to_string())?;
+            for i in 0..20u32 {
+                let id = format!("w{worker}-r{i}");
+                let trace = eval_trace(&engine, &id, "fs_read", i64::from(i + 1) * 1_000)
+                    .map_err(|e| e.to_string())?;
+                sink.append(&trace).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }));
+    }
+
+    for handle in handles {
+        handle
+            .join()
+            .map_err(|_| "worker thread panicked")?
+            .map_err(|e| format!("worker error: {e}"))?;
+    }
+
+    let count = JsonlAuditSink::verify_file(&log_path)?;
+    assert_eq!(count, 40);
+    Ok(())
+}

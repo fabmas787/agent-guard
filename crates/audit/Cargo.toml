@@ -1,0 +1,21 @@
+[package]
+name = "agent-guard-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agent-guard-core.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+agent-guard-policies = { path = "../policies" }
+tempfile.workspace = true
