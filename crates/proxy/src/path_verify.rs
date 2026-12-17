@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use agent_guard_core::ToolRequest;
-use agent_guard_policies::{DEFAULT_PATH_FIELDS, ToolPatternMatcher};
+use agent_guard_policies::{
+    DEFAULT_MAX_DECODE_PASSES, DEFAULT_PATH_FIELDS, ToolPatternMatcher, decode_path_percent_layers,
+};
 use anyhow::{Context, bail};
 use serde_json::Value;
 
@@ -18,6 +20,7 @@ pub struct RuntimePathVerifier {
     allowed_roots: Vec<PathBuf>,
     path_fields: BTreeSet<String>,
     tool_matcher: ToolPatternMatcher,
+    max_decode_passes: usize,
 }
 
 impl RuntimePathVerifier {
@@ -40,6 +43,7 @@ impl RuntimePathVerifier {
                 .map(|s| (*s).to_owned())
                 .collect(),
             tool_matcher: ToolPatternMatcher::from_patterns(&[])?,
+            max_decode_passes: DEFAULT_MAX_DECODE_PASSES,
         })
     }
 
@@ -55,6 +59,13 @@ impl RuntimePathVerifier {
         if !fields.is_empty() {
             self.path_fields = fields;
         }
+        self
+    }
+
+    /// Sets the maximum number of percent-decoding passes performed before filesystem checks.
+    #[must_use]
+    pub fn with_max_decode_passes(mut self, passes: usize) -> Self {
+        self.max_decode_passes = passes;
         self
     }
 
@@ -120,23 +131,38 @@ impl RuntimePathVerifier {
         if self.allowed_roots.is_empty() {
             bail!("runtime path verification failed: no allowed_roots configured");
         }
-        if raw.trim().is_empty()
-            || raw.contains('\0')
-            || raw.contains('\\')
-            || raw.starts_with('~')
-            || raw.contains("://")
-        {
-            bail!("runtime path verification rejected malformed path `{raw}`");
+        if raw.trim().is_empty() {
+            bail!("runtime path verification rejected empty path");
         }
 
-        let candidate = Path::new(raw);
+        let decoded =
+            decode_path_percent_layers(raw, self.max_decode_passes).map_err(|reason| {
+                anyhow::anyhow!("runtime path verification rejected path `{raw}`: {reason}")
+            })?;
+        if decoded.trim().is_empty() {
+            bail!("runtime path verification rejected empty decoded path `{raw}`");
+        }
+
+        self.verify_resolved_path(raw, workspace_root)?;
+        if decoded != raw {
+            self.verify_resolved_path(&decoded, workspace_root)?;
+        }
+        Ok(())
+    }
+
+    fn verify_resolved_path(
+        &self,
+        path_str: &str,
+        workspace_root: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        let candidate = Path::new(path_str);
         let resolved = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else if let Some(ws) = workspace_root {
             ws.join(candidate)
         } else {
             bail!(
-                "runtime path verification rejected relative path `{raw}` without workspace_root"
+                "runtime path verification rejected relative path `{path_str}` without workspace_root"
             );
         };
 
@@ -151,7 +177,7 @@ impl RuntimePathVerifier {
             if !self.is_within_roots(&canonical) {
                 bail!(
                     "runtime anti-TOCTOU check blocked path `{}` (resolved to `{}`) outside allowed_roots",
-                    raw,
+                    path_str,
                     canonical.display()
                 );
             }
@@ -179,14 +205,16 @@ impl RuntimePathVerifier {
                 })?;
                 for comp in suffix.components() {
                     if !matches!(comp, Component::Normal(_)) {
-                        bail!("runtime path verification rejected non-normal component in `{raw}`");
+                        bail!(
+                            "runtime path verification rejected non-normal component in `{path_str}`"
+                        );
                     }
                 }
                 return Ok(());
             }
         }
 
-        bail!("runtime path verification found no existing ancestor for `{raw}`");
+        bail!("runtime path verification found no existing ancestor for `{path_str}`");
     }
 
     fn is_within_roots(&self, canonical_path: &Path) -> bool {

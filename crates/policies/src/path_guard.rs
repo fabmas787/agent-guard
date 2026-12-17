@@ -8,10 +8,10 @@ use serde_json::Value;
 use crate::error::PolicyError;
 use crate::tool_list::{ToolPatternMatcher, push_fp_bytes, push_fp_strs};
 
-const DEFAULT_MAX_DECODE_PASSES: usize = 4;
+pub const DEFAULT_MAX_DECODE_PASSES: usize = 4;
 const DEFAULT_MAX_JSON_DEPTH: usize = 32;
 
-pub const DEFAULT_PATH_FIELDS: [&str; 11] = [
+pub const DEFAULT_PATH_FIELDS: [&str; 17] = [
     "path",
     "file",
     "file_path",
@@ -23,6 +23,12 @@ pub const DEFAULT_PATH_FIELDS: [&str; 11] = [
     "destination",
     "src",
     "source",
+    "paths",
+    "uri",
+    "cwd",
+    "working_directory",
+    "filename",
+    "root",
 ];
 
 /// Configuration for `PathTraversalGuardRule`.
@@ -189,34 +195,9 @@ impl PathTraversalGuardRule {
             return Err("path argument must not be empty".to_owned());
         }
 
-        check_raw_chars(raw)?;
-        check_path_scheme_or_tilde(raw)?;
-        if has_parent_segment(raw) {
-            return Err("path contains forbidden `..` traversal segment".to_owned());
-        }
-
-        let mut current = raw.to_owned();
-        for _ in 0..self.max_decode_passes {
-            let (decoded, changed) = percent_decode_once(&current)?;
-            if !changed {
-                break;
-            }
-            check_raw_chars(&decoded)?;
-            check_path_scheme_or_tilde(&decoded)?;
-            if has_parent_segment(&decoded) {
-                return Err("decoded path contains forbidden `..` traversal segment".to_owned());
-            }
-            current = decoded;
-        }
-
-        if current.contains('%') {
-            let (_, still_decodable) = percent_decode_once(&current)?;
-            if still_decodable {
-                return Err(format!(
-                    "path exceeds maximum {} percent-encoding passes",
-                    self.max_decode_passes
-                ));
-            }
+        let current = decode_path_percent_layers(raw, self.max_decode_passes)?;
+        if current.trim().is_empty() {
+            return Err("path argument must not be empty".to_owned());
         }
 
         let resolved_components = if current.starts_with('/') {
@@ -296,6 +277,43 @@ impl PolicyRule for PathTraversalGuardRule {
     fn config_fingerprint(&self) -> Vec<u8> {
         self.fingerprint.clone()
     }
+}
+
+/// Validates raw path characters and iteratively percent-decodes up to `max_decode_passes` layers.
+///
+/// Fails closed on forbidden characters, URI schemes, tilde expansion, `..` traversal segments,
+/// malformed percent escapes, or encodings deeper than `max_decode_passes`.
+pub fn decode_path_percent_layers(raw: &str, max_decode_passes: usize) -> Result<String, String> {
+    check_raw_chars(raw)?;
+    check_path_scheme_or_tilde(raw)?;
+    if has_parent_segment(raw) {
+        return Err("path contains forbidden `..` traversal segment".to_owned());
+    }
+
+    let mut current = raw.to_owned();
+    for _ in 0..max_decode_passes {
+        let (decoded, changed) = percent_decode_once(&current)?;
+        if !changed {
+            break;
+        }
+        check_raw_chars(&decoded)?;
+        check_path_scheme_or_tilde(&decoded)?;
+        if has_parent_segment(&decoded) {
+            return Err("decoded path contains forbidden `..` traversal segment".to_owned());
+        }
+        current = decoded;
+    }
+
+    if current.contains('%') {
+        let (_, still_decodable) = percent_decode_once(&current)?;
+        if still_decodable {
+            return Err(format!(
+                "path exceeds maximum {max_decode_passes} percent-encoding passes"
+            ));
+        }
+    }
+
+    Ok(current)
 }
 
 fn check_path_scheme_or_tilde(s: &str) -> Result<(), String> {

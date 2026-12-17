@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
@@ -87,14 +87,25 @@ impl JsonlAuditSink {
     /// O(1) memory under an exclusive file lock before resuming; any tampering fails closed.
     pub fn open(path: impl AsRef<Path>, fsync_on_append: bool) -> Result<Self, AuditError> {
         let path_ref = path.as_ref();
-        let mut file = OpenOptions::new()
-            .read(true)
-            .create(true)
-            .append(true)
-            .open(path_ref)
-            .map_err(|e| AuditError::Io {
-                message: format!("failed to open `{}`: {e}", path_ref.display()),
+        if let Some(parent) = path_ref.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| AuditError::Io {
+                message: format!("failed to create directory `{}`: {e}", parent.display()),
             })?;
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts.open(path_ref).map_err(|e| AuditError::Io {
+            message: format!("failed to open `{}`: {e}", path_ref.display()),
+        })?;
 
         let lock = FileLockGuard::lock(&file)?;
         file.seek(SeekFrom::Start(0)).map_err(|e| AuditError::Io {

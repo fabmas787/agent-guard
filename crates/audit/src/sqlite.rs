@@ -55,6 +55,9 @@ impl SqliteAuditSink {
             })?;
         }
 
+        #[cfg(unix)]
+        let created_new = !path_ref.exists();
+
         let conn = Connection::open(path_ref).map_err(|e| AuditError::Io {
             message: format!(
                 "failed to open SQLite audit DB `{}`: {e}",
@@ -62,9 +65,22 @@ impl SqliteAuditSink {
             ),
         })?;
 
+        #[cfg(unix)]
+        if created_new && path_ref.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path_ref, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                AuditError::Io {
+                    message: format!(
+                        "failed to set permissions on SQLite audit DB `{}`: {e}",
+                        path_ref.display()
+                    ),
+                }
+            })?;
+        }
+
         let sync_mode = if fsync { "FULL" } else { "NORMAL" };
         let pragma_sql = format!(
-            "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = {sync_mode};"
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_mode};"
         );
         conn.execute_batch(&pragma_sql)
             .map_err(|e| AuditError::Io {
@@ -216,7 +232,7 @@ where
 {
     let mut stmt = conn
         .prepare(
-            "SELECT sequence, prev_hash, entry_hash, trace_json FROM audit_entries ORDER BY sequence ASC",
+            "SELECT sequence, prev_hash, entry_hash, timestamp_ns, request_id, tool_name, decision_kind, canonical_digest, trace_json FROM audit_entries ORDER BY sequence ASC",
         )
         .map_err(|e| AuditError::Io {
             message: format!("failed to prepare SQLite audit scan query: {e}"),
@@ -245,7 +261,22 @@ where
         let entry_hash: String = row.get(2).map_err(|e| AuditError::Io {
             message: format!("failed to read `entry_hash` column: {e}"),
         })?;
-        let trace_json: String = row.get(3).map_err(|e| AuditError::Io {
+        let timestamp_ns: i64 = row.get(3).map_err(|e| AuditError::Io {
+            message: format!("failed to read `timestamp_ns` column: {e}"),
+        })?;
+        let request_id: String = row.get(4).map_err(|e| AuditError::Io {
+            message: format!("failed to read `request_id` column: {e}"),
+        })?;
+        let tool_name: String = row.get(5).map_err(|e| AuditError::Io {
+            message: format!("failed to read `tool_name` column: {e}"),
+        })?;
+        let decision_kind: String = row.get(6).map_err(|e| AuditError::Io {
+            message: format!("failed to read `decision_kind` column: {e}"),
+        })?;
+        let canonical_digest: String = row.get(7).map_err(|e| AuditError::Io {
+            message: format!("failed to read `canonical_digest` column: {e}"),
+        })?;
+        let trace_json: String = row.get(8).map_err(|e| AuditError::Io {
             message: format!("failed to read `trace_json` column: {e}"),
         })?;
 
@@ -262,6 +293,53 @@ where
         };
 
         verify_entry(&entry, expected_seq, &expected_prev)?;
+
+        if timestamp_ns != entry.trace.timestamp_ns {
+            return Err(AuditError::ChainIntegrity {
+                sequence,
+                reason: format!(
+                    "SQLite `timestamp_ns` column ({timestamp_ns}) does not match trace ({})",
+                    entry.trace.timestamp_ns
+                ),
+            });
+        }
+        if request_id != entry.trace.request.id.as_str() {
+            return Err(AuditError::ChainIntegrity {
+                sequence,
+                reason: format!(
+                    "SQLite `request_id` column (`{request_id}`) does not match trace (`{}`)",
+                    entry.trace.request.id.as_str()
+                ),
+            });
+        }
+        if tool_name != entry.trace.request.tool_name {
+            return Err(AuditError::ChainIntegrity {
+                sequence,
+                reason: format!(
+                    "SQLite `tool_name` column (`{tool_name}`) does not match trace (`{}`)",
+                    entry.trace.request.tool_name
+                ),
+            });
+        }
+        let expected_decision_kind = decision_kind_str(entry.trace.decision.kind);
+        if decision_kind != expected_decision_kind {
+            return Err(AuditError::ChainIntegrity {
+                sequence,
+                reason: format!(
+                    "SQLite `decision_kind` column (`{decision_kind}`) does not match trace (`{expected_decision_kind}`)"
+                ),
+            });
+        }
+        if canonical_digest != entry.trace.canonical_digest {
+            return Err(AuditError::ChainIntegrity {
+                sequence,
+                reason: format!(
+                    "SQLite `canonical_digest` column (`{canonical_digest}`) does not match trace (`{}`)",
+                    entry.trace.canonical_digest
+                ),
+            });
+        }
+
         visitor(&entry)?;
 
         expected_prev.clone_from(&entry.entry_hash);

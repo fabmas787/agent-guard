@@ -32,9 +32,7 @@ impl ToolPatternMatcher {
         if globset.is_match(&canonical) || globset.is_match(&bare) {
             return true;
         }
-        if req.namespace.is_none()
-            && let Some((_, suffix)) = bare.rsplit_once("::")
-        {
+        if let Some((_, suffix)) = bare.rsplit_once("::") {
             return globset.is_match(suffix);
         }
         false
@@ -143,14 +141,11 @@ impl PolicyRule for ToolListRule {
             Some(ns) => format!("{}::{}", self.normalize_for_match(ns), bare),
             None => bare.clone(),
         };
-        let bare_suffix = if req.namespace.is_none() {
-            bare.rsplit_once("::").map(|(_, s)| s)
-        } else {
-            None
-        };
+        let bare_suffix = bare.rsplit_once("::").map(|(_, s)| s);
 
         // Denylist checks canonical (`ns::tool`), bare (`tool`), and `::` suffix to prevent
-        // namespace-prefix bypasses even when MCP sends `ns::tool` in `tool_name`.
+        // namespace-prefix bypasses even when MCP sends `ns::tool` in `tool_name` or combines
+        // `namespace` with a `sub::tool` name.
         if self.denylist.is_match(&canonical)
             || self.denylist.is_match(&bare)
             || bare_suffix.is_some_and(|s| self.denylist.is_match(s))

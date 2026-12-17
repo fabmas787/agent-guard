@@ -8,7 +8,9 @@ use serde::Deserialize;
 use crate::arg_matcher::{ArgMatcherConfig, ArgMatcherRule};
 use crate::budget::{BudgetScope, RateBudgetConfig, RateBudgetRule};
 use crate::error::PolicyError;
-use crate::path_guard::{DEFAULT_PATH_FIELDS, PathTraversalConfig, PathTraversalGuardRule};
+use crate::path_guard::{
+    DEFAULT_MAX_DECODE_PASSES, DEFAULT_PATH_FIELDS, PathTraversalConfig, PathTraversalGuardRule,
+};
 use crate::tool_list::ToolListRule;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -96,7 +98,7 @@ const fn default_max_bytes() -> usize {
 }
 
 const fn default_decode_passes() -> usize {
-    4
+    DEFAULT_MAX_DECODE_PASSES
 }
 
 const fn default_cost() -> u64 {
@@ -177,6 +179,45 @@ impl LocalTomlPolicySource {
             tool_patterns.into_iter().collect()
         };
         (tools, path_fields)
+    }
+
+    /// Returns the deduplicated union of `allowed_roots` configured across all `path_traversal`
+    /// rules, in deterministic sorted order.
+    #[must_use]
+    pub fn runtime_allowed_roots(&self) -> Vec<String> {
+        let mut roots = BTreeSet::new();
+        for rule in &self.parsed.rules {
+            if let RuleConfig::PathTraversal { allowed_roots, .. } = rule {
+                roots.extend(allowed_roots.iter().cloned());
+            }
+        }
+        roots.into_iter().collect()
+    }
+
+    /// Returns the maximum `max_decode_passes` configured across `path_traversal` rules,
+    /// defaulting to `DEFAULT_MAX_DECODE_PASSES` when no `path_traversal` rules are present.
+    #[must_use]
+    pub fn runtime_max_decode_passes(&self) -> usize {
+        self.parsed
+            .rules
+            .iter()
+            .filter_map(|rule| match rule {
+                RuleConfig::PathTraversal {
+                    max_decode_passes, ..
+                } => Some(*max_decode_passes),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(DEFAULT_MAX_DECODE_PASSES)
+    }
+
+    /// Returns `true` if the policy source declares at least one `path_traversal` rule.
+    #[must_use]
+    pub fn has_path_traversal_rules(&self) -> bool {
+        self.parsed
+            .rules
+            .iter()
+            .any(|rule| matches!(rule, RuleConfig::PathTraversal { .. }))
     }
 }
 

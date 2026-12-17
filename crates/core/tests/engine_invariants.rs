@@ -404,6 +404,49 @@ fn fail_closed_on_malformed_requests() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
+fn fail_closed_on_request_id_control_characters() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::new(7_500);
+    let engine = PolicyEngine::with_default_strategy(vec![Box::new(StaticRule {
+        id: "allow-all",
+        verdict: RuleVerdict::Allow { reason: None },
+    })]);
+    let ctx = sample_context();
+
+    for bad_id in [
+        "req-\x1b[31mevil",
+        "\x1b",
+        "req-\nid",
+        "req-\rid",
+        "req-\0id",
+    ] {
+        let req = ToolRequest::new(
+            RequestId::new(bad_id),
+            "fs_read",
+            json!({"path": "/workspace/README.md"}),
+            ActorContext::new("agent"),
+        );
+        let validation_err = req
+            .validate()
+            .err()
+            .ok_or("expected control char RequestId validation error")?;
+        assert_eq!(
+            validation_err,
+            CoreError::InvalidRequest {
+                reason: "request id must not contain control characters".to_owned(),
+            }
+        );
+
+        let outcome = engine.evaluate(&req, &ctx, &clock)?;
+        assert!(outcome.decision.is_denied());
+        assert_eq!(outcome.decision.reason_code, ReasonCode::MalformedRequest);
+        assert!(outcome.permit.is_none());
+        assert!(outcome.approval_challenge.is_none());
+    }
+
+    Ok(())
+}
+
+#[test]
 fn require_approval_withholds_permit_until_valid_receipt() -> Result<(), Box<dyn std::error::Error>>
 {
     let clock = FixedClock::new(10_000);

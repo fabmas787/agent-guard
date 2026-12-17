@@ -175,3 +175,28 @@ fn jsonl_concurrent_sinks_maintain_contiguous_hash_chain() -> Result<(), Box<dyn
     assert_eq!(count, 40);
     Ok(())
 }
+
+#[test]
+fn jsonl_open_creates_parent_directories_and_sets_0600_mode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let log_path = dir.path().join("nested").join("audit").join("events.jsonl");
+    assert!(!log_path.exists());
+
+    let engine = build_engine()?;
+    let sink = JsonlAuditSink::open(&log_path, false)?;
+    sink.append(&eval_trace(&engine, "nested-1", "fs_read", 1_000)?)?;
+    sink.flush()?;
+
+    assert!(log_path.exists());
+    assert_eq!(JsonlAuditSink::verify_file(&log_path)?, 1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&log_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    Ok(())
+}

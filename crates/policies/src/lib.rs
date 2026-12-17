@@ -8,6 +8,9 @@ pub mod tool_list;
 pub use arg_matcher::{ArgMatcherConfig, ArgMatcherRule};
 pub use budget::{BudgetScope, RateBudgetConfig, RateBudgetRule};
 pub use error::PolicyError;
-pub use path_guard::{DEFAULT_PATH_FIELDS, PathTraversalConfig, PathTraversalGuardRule};
+pub use path_guard::{
+    DEFAULT_MAX_DECODE_PASSES, DEFAULT_PATH_FIELDS, PathTraversalConfig, PathTraversalGuardRule,
+    decode_path_percent_layers,
+};
 pub use toml_source::LocalTomlPolicySource;
 pub use tool_list::{ToolListRule, ToolPatternMatcher};

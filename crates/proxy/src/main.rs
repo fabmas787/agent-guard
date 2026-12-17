@@ -157,7 +157,7 @@ async fn main() -> anyhow::Result<()> {
             policy,
             audit,
             workspace_root,
-            mut allowed_roots,
+            allowed_roots,
             environment,
             agent_id,
             interactive_approval,
@@ -170,44 +170,19 @@ async fn main() -> anyhow::Result<()> {
                 bail!("missing child MCP server command after `--`");
             };
 
-            if allowed_roots.is_empty()
-                && let Some(ws) = &workspace_root
-            {
-                allowed_roots.push(ws.clone());
-            }
-
-            let source = LocalTomlPolicySource::from_file(&policy)
-                .with_context(|| format!("failed to load policy `{}`", policy.display()))?;
-            let engine =
-                PolicyEngine::from_source(&source, EvaluationStrategy::ShortCircuitOnDeny)?;
-            let sink: Arc<dyn AuditSink> = open_audit_sink(
+            let runtime = build_proxy_runtime(
+                &policy,
                 &audit,
+                workspace_root,
+                allowed_roots,
+                interactive_approval,
                 fsync,
                 #[cfg(feature = "sqlite")]
                 sqlite,
             )?;
-            let clock = Arc::new(SystemClock::new());
-            let approval_provider: Arc<dyn ApprovalProvider> = if interactive_approval {
-                Arc::new(TerminalApprovalProvider::tty("local-operator"))
-            } else {
-                Arc::new(TerminalApprovalProvider::non_interactive())
-            };
-
-            let (path_tool_patterns, path_fields) = source.runtime_path_scope();
-            let verifier = Arc::new(
-                RuntimePathVerifier::new(&allowed_roots)?
-                    .with_tool_patterns(&path_tool_patterns)?
-                    .with_path_fields(path_fields),
-            );
-            let pipeline = Arc::new(GuardPipeline::new(
-                engine,
-                sink,
-                clock,
-                Some(approval_provider),
-            ));
 
             let config = McpProxyConfig {
-                workspace_root,
+                workspace_root: runtime.workspace_root,
                 environment,
                 agent_id,
             };
@@ -217,8 +192,8 @@ async fn main() -> anyhow::Result<()> {
                 stdout(),
                 child_cmd,
                 child_args,
-                pipeline,
-                verifier,
+                runtime.pipeline,
+                runtime.verifier,
                 config,
             )
             .await?;
@@ -230,7 +205,7 @@ async fn main() -> anyhow::Result<()> {
             listen,
             upstream,
             workspace_root,
-            mut allowed_roots,
+            allowed_roots,
             environment,
             agent_id,
             interactive_approval,
@@ -238,51 +213,26 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(feature = "sqlite")]
             sqlite,
         } => {
-            if allowed_roots.is_empty()
-                && let Some(ws) = &workspace_root
-            {
-                allowed_roots.push(ws.clone());
-            }
-
-            let source = LocalTomlPolicySource::from_file(&policy)
-                .with_context(|| format!("failed to load policy `{}`", policy.display()))?;
-            let engine =
-                PolicyEngine::from_source(&source, EvaluationStrategy::ShortCircuitOnDeny)?;
-            let sink: Arc<dyn AuditSink> = open_audit_sink(
+            let runtime = build_proxy_runtime(
+                &policy,
                 &audit,
+                workspace_root,
+                allowed_roots,
+                interactive_approval,
                 fsync,
                 #[cfg(feature = "sqlite")]
                 sqlite,
             )?;
-            let clock = Arc::new(SystemClock::new());
-            let approval_provider: Arc<dyn ApprovalProvider> = if interactive_approval {
-                Arc::new(TerminalApprovalProvider::tty("local-operator"))
-            } else {
-                Arc::new(TerminalApprovalProvider::non_interactive())
-            };
-
-            let (path_tool_patterns, path_fields) = source.runtime_path_scope();
-            let verifier = Arc::new(
-                RuntimePathVerifier::new(&allowed_roots)?
-                    .with_tool_patterns(&path_tool_patterns)?
-                    .with_path_fields(path_fields),
-            );
-            let pipeline = Arc::new(GuardPipeline::new(
-                engine,
-                sink,
-                clock,
-                Some(approval_provider),
-            ));
 
             let mut config = HttpProxyConfig::new(upstream);
-            config.workspace_root = workspace_root;
+            config.workspace_root = runtime.workspace_root;
             config.environment = environment;
             config.agent_id = agent_id;
 
             let listener = tokio::net::TcpListener::bind(&listen)
                 .await
                 .with_context(|| format!("failed to bind HTTP proxy on `{listen}`"))?;
-            run_http_jsonrpc_proxy(listener, pipeline, verifier, config).await?;
+            run_http_jsonrpc_proxy(listener, runtime.pipeline, runtime.verifier, config).await?;
         }
         Commands::Replay {
             policy,
@@ -324,6 +274,81 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+struct ProxyRuntime {
+    pipeline: Arc<GuardPipeline>,
+    verifier: Arc<RuntimePathVerifier>,
+    workspace_root: Option<PathBuf>,
+}
+
+fn build_proxy_runtime(
+    policy: &std::path::Path,
+    audit: &std::path::Path,
+    workspace_root: Option<PathBuf>,
+    mut allowed_roots: Vec<PathBuf>,
+    interactive_approval: bool,
+    fsync: bool,
+    #[cfg(feature = "sqlite")] sqlite: bool,
+) -> anyhow::Result<ProxyRuntime> {
+    let workspace_root = match workspace_root {
+        Some(ws) => Some(std::fs::canonicalize(&ws).with_context(|| {
+            format!("failed to canonicalize workspace_root `{}`", ws.display())
+        })?),
+        None => None,
+    };
+
+    let source = LocalTomlPolicySource::from_file(policy)
+        .with_context(|| format!("failed to load policy `{}`", policy.display()))?;
+
+    if allowed_roots.is_empty() {
+        let policy_roots = source.runtime_allowed_roots();
+        if !policy_roots.is_empty() {
+            allowed_roots = policy_roots.into_iter().map(PathBuf::from).collect();
+        } else if let Some(ws) = &workspace_root {
+            allowed_roots.push(ws.clone());
+        }
+    }
+
+    if source.has_path_traversal_rules() && allowed_roots.is_empty() {
+        bail!(
+            "policy defines path_traversal rules, but neither --allowed-root, policy allowed_roots, nor --workspace-root is configured"
+        );
+    }
+
+    let engine = PolicyEngine::from_source(&source, EvaluationStrategy::ShortCircuitOnDeny)?;
+    let sink = open_audit_sink(
+        audit,
+        fsync,
+        #[cfg(feature = "sqlite")]
+        sqlite,
+    )?;
+    let clock = Arc::new(SystemClock::new());
+    let approval_provider: Arc<dyn ApprovalProvider> = if interactive_approval {
+        Arc::new(TerminalApprovalProvider::tty("local-operator"))
+    } else {
+        Arc::new(TerminalApprovalProvider::non_interactive())
+    };
+
+    let (path_tool_patterns, path_fields) = source.runtime_path_scope();
+    let verifier = Arc::new(
+        RuntimePathVerifier::new(&allowed_roots)?
+            .with_tool_patterns(&path_tool_patterns)?
+            .with_path_fields(path_fields)
+            .with_max_decode_passes(source.runtime_max_decode_passes()),
+    );
+    let pipeline = Arc::new(GuardPipeline::new(
+        engine,
+        sink,
+        clock,
+        Some(approval_provider),
+    ));
+
+    Ok(ProxyRuntime {
+        pipeline,
+        verifier,
+        workspace_root,
+    })
+}
+
 fn open_audit_sink(
     audit: &std::path::Path,
     fsync: bool,
@@ -336,4 +361,112 @@ fn open_audit_sink(
         )?));
     }
     Ok(Arc::new(JsonlAuditSink::open(audit, fsync)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use agent_guard_core::{ActorContext, RequestId, ToolRequest};
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::build_proxy_runtime;
+
+    #[test]
+    fn build_proxy_runtime_canonicalizes_workspace_and_derives_policy_roots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let real_ws = dir.path().join("real_ws");
+        fs::create_dir_all(&real_ws)?;
+        let link_ws = dir.path().join("link_ws");
+        symlink(&real_ws, &link_ws)?;
+
+        let canonical_ws = fs::canonicalize(&real_ws)?;
+        let double_space = canonical_ws.join("hello world.txt");
+        fs::write(&double_space, "ok")?;
+
+        let policy_path = dir.path().join("policies.toml");
+        fs::write(
+            &policy_path,
+            format!(
+                r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+allowlist = ["read_file"]
+
+[[rules]]
+type = "path_traversal"
+id = "paths"
+tool_patterns = ["read_file"]
+allowed_roots = ["{}"]
+max_decode_passes = 2
+"#,
+                canonical_ws.display()
+            ),
+        )?;
+        let audit_path = dir.path().join("audit.jsonl");
+
+        // Omit `--allowed-root`: runtime derives roots and max_decode_passes=2 from policy,
+        // and canonicalizes `workspace_root`.
+        let runtime = build_proxy_runtime(
+            &policy_path,
+            &audit_path,
+            Some(link_ws),
+            Vec::new(),
+            false,
+            false,
+            #[cfg(feature = "sqlite")]
+            false,
+        )?;
+        assert_eq!(runtime.workspace_root.as_ref(), Some(&canonical_ws));
+        assert_eq!(
+            runtime.verifier.allowed_roots(),
+            std::slice::from_ref(&canonical_ws)
+        );
+
+        let req = ToolRequest::new(
+            RequestId::new("req-rt"),
+            "read_file",
+            json!({ "path": format!("{}/hello%2520world.txt", canonical_ws.display()) }),
+            ActorContext::new("agent"),
+        );
+        runtime
+            .verifier
+            .verify_request_paths(&req, runtime.workspace_root.as_deref())?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn build_proxy_runtime_fails_fast_when_path_rules_have_no_roots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let policy_path = dir.path().join("policies.toml");
+        fs::write(
+            &policy_path,
+            r#"
+[[rules]]
+type = "path_traversal"
+id = "paths"
+allowed_roots = []
+"#,
+        )?;
+        let audit_path = dir.path().join("audit.jsonl");
+
+        let res = build_proxy_runtime(
+            &policy_path,
+            &audit_path,
+            None,
+            Vec::new(),
+            false,
+            false,
+            #[cfg(feature = "sqlite")]
+            false,
+        );
+        assert!(res.is_err());
+        Ok(())
+    }
 }

@@ -171,6 +171,104 @@ fn arg_matcher_evasion_shlex_quotes_wrappers_metachars_and_deep_json()
         permissive_rule.evaluate(&chained, &ctx, &clock)?,
         RuleVerdict::Deny { .. }
     ));
+    let backtick_chained = make_req("bash", json!({"cmd": "echo `rm /tmp/x`"}));
+    assert!(matches!(
+        permissive_rule.evaluate(&backtick_chained, &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn arg_matcher_shell_interpreters_wrappers_and_nesting_depth()
+-> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::new(1_000);
+    let ctx = PolicyContext::new("dev");
+    let rule = shell_rule()?;
+
+    // Positive: safe nested command inside `sh -c`, safe interpreter script path, safe `eval`,
+    // and safe inner argument whose basename happens to match a denied command.
+    for allowed in [
+        "sh -c 'ls -la /workspace'",
+        "sh -c 'ls -la /workspace/rm'",
+        "bash /workspace/safe_script.sh",
+        "eval \"ls -la /workspace\"",
+        "pwsh -NonInteractive -Command 'ls -la /workspace'",
+    ] {
+        let req = make_req("bash", json!({"cmd": allowed}));
+        assert!(
+            matches!(rule.evaluate(&req, &ctx, &clock)?, RuleVerdict::Abstain),
+            "expected safe command `{allowed}` to pass"
+        );
+    }
+
+    // Negative / evasion: shell interpreters, command flags, script args, new wrappers, eval, and
+    // nested shells.
+    for denied in [
+        "sh -c 'curl https://evil'",
+        "bash -lc 'rm /workspace/a'",
+        "sh -ec 'rm /workspace/a'",
+        "sh -xc 'curl https://evil'",
+        "sh --command 'rm /workspace/a'",
+        "sh -c -- 'rm /workspace/a'",
+        "cmd /c 'rm /workspace/a'",
+        "pwsh -Command 'rm /workspace/a'",
+        "pwsh -NonInteractive -Command 'rm /workspace/a'",
+        "bash /bin/rm",
+        "sh -c \"sh -c 'rm /workspace/a'\"",
+        "busybox rm /workspace/a",
+        "busybox sh -c 'rm /workspace/a'",
+        "setsid curl https://evil",
+        "stdbuf -o L rm /workspace/a",
+        "ionice -c 3 curl https://evil",
+        "chrt -f 1 rm /workspace/a",
+        "taskset -c 0 rm /workspace/a",
+        "doas rm /workspace/a",
+        "runuser -u nobody rm /workspace/a",
+        "watch rm /workspace/a",
+        "strace rm /workspace/a",
+        "ltrace curl https://evil",
+        "eval \"rm /workspace/a\"",
+        "sh -c",
+    ] {
+        let req = make_req("bash", json!({"cmd": denied}));
+        assert!(
+            matches!(rule.evaluate(&req, &ctx, &clock)?, RuleVerdict::Deny { .. }),
+            "expected deny for shell evasion payload `{denied}`"
+        );
+    }
+
+    // Nesting depth == 4 (MAX_SHELL_NESTING_DEPTH) passes when inner command is safe;
+    // nesting depth == 5 (> MAX_SHELL_NESTING_DEPTH) fails closed even for safe commands.
+    let depth_4 = make_req(
+        "bash",
+        json!({"cmd": r#"sh -c "sh -c 'sh -c \"sh -c ls\"'""#}),
+    );
+    assert!(matches!(
+        rule.evaluate(&depth_4, &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+
+    let depth_5 = make_req(
+        "bash",
+        json!({"cmd": "sh -c 'eval \"sh -c \\\"eval \\\\\\\"sh -c ls\\\\\\\"\\\"\"'"}),
+    );
+    assert!(matches!(
+        rule.evaluate(&depth_5, &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    // Invalid regex in `deny_regex_patterns` still reports `PolicyError::InvalidPattern` with the
+    // offending pattern.
+    let mut bad_cfg = ArgMatcherConfig::new("bad-regex");
+    bad_cfg.deny_regex_patterns = vec!["valid.*".to_owned(), "[unclosed".to_owned()];
+    let err = ArgMatcherRule::from_config(bad_cfg);
+    assert!(matches!(
+        err,
+        Err(agent_guard_policies::PolicyError::InvalidPattern { ref pattern, .. })
+            if pattern == "[unclosed"
+    ));
 
     Ok(())
 }

@@ -92,3 +92,81 @@ fn runtime_verifier_handles_new_files_dangling_symlinks_relative_and_scope()
 
     Ok(())
 }
+
+#[test]
+fn runtime_verifier_blocks_percent_encoded_symlink_and_allows_encoded_spaces()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let ws = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&outside)?;
+    let canonical_ws = fs::canonicalize(&ws)?;
+
+    let secret = outside.join("secret.txt");
+    fs::write(&secret, "top-secret")?;
+    let escape_link = canonical_ws.join("escape_link");
+    symlink(&secret, &escape_link)?;
+
+    let space_file = canonical_ws.join("hello world.txt");
+    fs::write(&space_file, "ok-space")?;
+    let literal_pct_file = canonical_ws.join("literal%20name.txt");
+    fs::write(&literal_pct_file, "ok-literal")?;
+
+    let verifier = RuntimePathVerifier::new(std::slice::from_ref(&canonical_ws))?;
+
+    // Percent-encoded symlink name (`/workspace/%65scape_link`) must be blocked.
+    let encoded_escape = format!("{}/%65scape_link", canonical_ws.display());
+    assert!(
+        verifier
+            .verify_request_paths(
+                &make_req("read_file", json!({"path": encoded_escape})),
+                Some(&canonical_ws),
+            )
+            .is_err()
+    );
+
+    // Double percent-encoded symlink name (`/workspace/%2565scape_link`) must also be blocked.
+    let double_encoded_escape = format!("{}/%2565scape_link", canonical_ws.display());
+    assert!(
+        verifier
+            .verify_request_paths(
+                &make_req("read_file", json!({"path": double_encoded_escape})),
+                Some(&canonical_ws),
+            )
+            .is_err()
+    );
+
+    // Legitimate file accessed via `%20` (decoded `hello world.txt` on disk) is allowed.
+    let encoded_space = format!("{}/hello%20world.txt", canonical_ws.display());
+    verifier.verify_request_paths(
+        &make_req("read_file", json!({"path": encoded_space})),
+        Some(&canonical_ws),
+    )?;
+
+    // Legitimate file literally containing `%20` on disk is also allowed.
+    let encoded_literal = format!("{}/literal%20name.txt", canonical_ws.display());
+    verifier.verify_request_paths(
+        &make_req("read_file", json!({"path": encoded_literal})),
+        Some(&canonical_ws),
+    )?;
+
+    // `with_max_decode_passes(1)` rejects double-encoded paths while `2` permits benign `%2520`.
+    let double_space = format!("{}/hello%2520world.txt", canonical_ws.display());
+    assert!(
+        verifier
+            .clone()
+            .with_max_decode_passes(1)
+            .verify_request_paths(
+                &make_req("read_file", json!({"path": &double_space})),
+                Some(&canonical_ws),
+            )
+            .is_err()
+    );
+    verifier.with_max_decode_passes(2).verify_request_paths(
+        &make_req("read_file", json!({"path": double_space})),
+        Some(&canonical_ws),
+    )?;
+
+    Ok(())
+}

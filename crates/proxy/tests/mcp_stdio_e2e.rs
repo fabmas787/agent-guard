@@ -201,9 +201,17 @@ async fn mcp_stdio_proxy_gates_tool_calls_and_blocks_symlink_escape()
         Some(-32002)
     );
 
-    // Audit log must be valid and replay cleanly with 0 drifts.
+    // Audit log must be valid (4 initial traces + 2 closure Deny traces) and replay cleanly with 0 drifts.
     let entry_count = JsonlAuditSink::verify_file(&audit_path)?;
-    assert_eq!(entry_count, 4);
+    assert_eq!(entry_count, 6);
+
+    let entries = JsonlAuditSink::read_entries(&audit_path)?;
+    assert!(entries.iter().any(|e| {
+        e.trace.decision.reason_code == agent_guard_core::ReasonCode::RuntimeVerificationBlocked
+    }));
+    assert!(entries.iter().any(|e| {
+        e.trace.decision.reason_code == agent_guard_core::ReasonCode::ApprovalDeniedOrUnavailable
+    }));
 
     let tool_rule_replay = ToolListRule::new(
         "tools",
@@ -222,7 +230,8 @@ async fn mcp_stdio_proxy_gates_tool_calls_and_blocks_symlink_escape()
     );
     let report = ReplayEngine::replay_jsonl_file(&replay_engine, &audit_path)?;
     assert!(report.is_clean());
-    assert_eq!(report.total_entries, 4);
+    assert_eq!(report.total_entries, 6);
+    assert_eq!(report.matched, 6);
 
     Ok(())
 }
@@ -279,7 +288,7 @@ fn terminal_approval_prompt_io_handles_yes_and_no() -> Result<(), Box<dyn std::e
     let (permit, _) =
         engine.issue_approved_permit(&req, &ctx, challenge_yes, &receipt_yes, &clock)?;
     assert_eq!(permit.approved_by(), Some("op"));
-    let _ = PipelineOutcome::Denied {
+    let _: PipelineOutcome = PipelineOutcome::Denied {
         decision: engine.evaluate(&req, &ctx, &clock)?.decision,
         trace: engine.evaluate(&req, &ctx, &clock)?.trace,
     };
@@ -556,5 +565,391 @@ allowed_roots = ["{ws_str}"]
         "replay failed: {}",
         String::from_utf8_lossy(&replay_out.stderr)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_stdio_proxy_blocks_resources_read_with_minus_32001_and_audits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let canonical_ws = fs::canonicalize(&workspace)?;
+
+    let child_script = dir.path().join("mock_mcp_res.sh");
+    let child_log = dir.path().join("child_res.log");
+    let script = format!(
+        r#"#!/bin/sh
+LOG_FILE="{log}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG_FILE"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05"}}}}'
+      ;;
+    *'"method":"resources/list"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"resources":[]}}}}'
+      ;;
+  esac
+done
+"#,
+        log = child_log.display()
+    );
+    fs::write(&child_script, script)?;
+    let mut perms = fs::metadata(&child_script)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&child_script, perms)?;
+
+    let audit_path = dir.path().join("audit_res.jsonl");
+    let make_rule = || -> Result<ToolListRule, Box<dyn std::error::Error>> {
+        Ok(ToolListRule::new(
+            "tools",
+            &["read_file".to_owned()],
+            &[],
+            &[],
+            true,
+        )?)
+    };
+
+    let engine = PolicyEngine::new(
+        vec![Box::new(make_rule()?)],
+        EvaluationStrategy::ShortCircuitOnDeny,
+    );
+    let sink: Arc<dyn AuditSink> = Arc::new(JsonlAuditSink::open(&audit_path, false)?);
+    let pipeline = Arc::new(GuardPipeline::new(
+        engine,
+        sink,
+        Arc::new(SystemClock::new()),
+        None,
+    ));
+    let verifier = Arc::new(RuntimePathVerifier::new(std::slice::from_ref(
+        &canonical_ws,
+    ))?);
+
+    let (client_writer_half, proxy_in_half) = tokio::io::duplex(8192);
+    let (proxy_out_half, client_reader_half) = tokio::io::duplex(8192);
+    let config = McpProxyConfig {
+        workspace_root: Some(canonical_ws),
+        environment: "test".to_owned(),
+        agent_id: "e2e-agent".to_owned(),
+    };
+
+    let child_cmd = child_script.to_string_lossy().into_owned();
+    let proxy_handle = tokio::spawn(async move {
+        run_mcp_stdio_proxy(
+            BufReader::new(proxy_in_half),
+            proxy_out_half,
+            &child_cmd,
+            &[],
+            pipeline,
+            verifier,
+            config,
+        )
+        .await
+    });
+
+    let messages = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"resources/list"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"file:///etc/passwd"}}),
+    ];
+
+    let mut writer = client_writer_half;
+    for msg in &messages {
+        writer
+            .write_all(serde_json::to_string(msg)?.as_bytes())
+            .await?;
+        writer.write_all(b"\n").await?;
+    }
+    writer.flush().await?;
+    drop(writer);
+
+    let mut reader = BufReader::new(client_reader_half).lines();
+    let mut responses = Vec::new();
+    while let Some(line) = reader.next_line().await? {
+        responses.push(serde_json::from_str::<Value>(&line)?);
+    }
+    proxy_handle.await??;
+
+    assert_eq!(responses.len(), 3);
+    let resp3 = responses
+        .iter()
+        .find(|v| v.get("id").and_then(Value::as_i64) == Some(3))
+        .ok_or("missing response 3")?;
+    assert_eq!(
+        resp3
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32001)
+    );
+
+    let child_received = fs::read_to_string(&child_log)?;
+    assert!(child_received.contains("\"initialize\""));
+    assert!(child_received.contains("\"resources/list\""));
+    assert!(!child_received.contains("resources/read"));
+    assert!(!child_received.contains("/etc/passwd"));
+
+    let entries = JsonlAuditSink::read_entries(&audit_path)?;
+    assert_eq!(entries.len(), 1);
+    let entry = entries.first().ok_or("expected 1 audit entry")?;
+    assert_eq!(entry.trace.request.namespace.as_deref(), Some("mcp"));
+    assert_eq!(entry.trace.request.tool_name, "resources/read");
+
+    let replay_engine = PolicyEngine::new(
+        vec![Box::new(make_rule()?)],
+        EvaluationStrategy::ShortCircuitOnDeny,
+    );
+    let report = ReplayEngine::replay_jsonl_file(&replay_engine, &audit_path)?;
+    assert!(report.is_clean());
+    assert_eq!(report.total_entries, 1);
+
+    Ok(())
+}
+
+#[test]
+fn prompt_approval_with_io_sanitizes_ansi_and_bidi_sequences()
+-> Result<(), Box<dyn std::error::Error>> {
+    use agent_guard_core::{CoreError, PolicyRule, RuleVerdict};
+    use agent_guard_proxy::sanitize_terminal_text;
+
+    struct MaliciousReasonRule;
+    impl PolicyRule for MaliciousReasonRule {
+        fn id(&self) -> &'static str {
+            "malicious-reason"
+        }
+
+        fn evaluate(
+            &self,
+            _req: &ToolRequest,
+            _ctx: &PolicyContext,
+            _clock: &dyn agent_guard_core::Clock,
+        ) -> Result<RuleVerdict, CoreError> {
+            Ok(RuleVerdict::RequireApproval {
+                reason: "danger \x1b[31mFAKE_PROMPT\x1b[0m \u{202E}evil\u{200B}\nspoofed"
+                    .to_owned(),
+            })
+        }
+
+        fn config_fingerprint(&self) -> Vec<u8> {
+            b"malicious-reason".to_vec()
+        }
+    }
+
+    let sanitized = sanitize_terminal_text(
+        "ok \x1b[2J \u{009B} \u{202A}\u{202E}\u{2066}\u{2069}\u{200B}\u{200F}\u{2060}\u{FEFF}\r\n",
+    );
+    assert!(!sanitized.contains('\x1b'));
+    assert!(!sanitized.contains('\u{009B}'));
+    assert!(!sanitized.contains('\u{202A}'));
+    assert!(!sanitized.contains('\u{202E}'));
+    assert!(!sanitized.contains('\u{2066}'));
+    assert!(!sanitized.contains('\u{2069}'));
+    assert!(!sanitized.contains('\u{200B}'));
+    assert!(!sanitized.contains('\u{200F}'));
+    assert!(!sanitized.contains('\u{2060}'));
+    assert!(!sanitized.contains('\u{FEFF}'));
+    assert!(!sanitized.contains('\r'));
+    assert!(!sanitized.contains('\n'));
+
+    let clock = FixedClock::new(10_000);
+    let engine = PolicyEngine::with_default_strategy(vec![Box::new(MaliciousReasonRule)]);
+    let req = ToolRequest::new(
+        RequestId::new("req-clean"),
+        "write_file",
+        json!({"path": "/workspace/out.txt"}),
+        ActorContext::new("agent"),
+    );
+    let ctx = PolicyContext::new("local");
+    let challenge = engine
+        .evaluate(&req, &ctx, &clock)?
+        .approval_challenge
+        .ok_or("expected challenge")?;
+
+    let mut input = Cursor::new(b"y\n");
+    let mut output = Vec::new();
+    let receipt = prompt_approval_with_io(&challenge, "op", &clock, &mut input, &mut output)?;
+    assert_eq!(receipt.outcome, ApprovalOutcome::Approved);
+
+    let rendered = String::from_utf8(output)?;
+    assert!(!rendered.contains('\x1b'));
+    assert!(!rendered.contains('\u{202E}'));
+    assert!(!rendered.contains('\u{200B}'));
+    assert!(rendered.contains("\\u{1b}"));
+    assert!(rendered.contains("\\u{202e}"));
+    assert!(rendered.contains("\\nspoofed"));
+
+    let (permit, _) = engine.issue_approved_permit(&req, &ctx, challenge, &receipt, &clock)?;
+    assert_eq!(permit.approved_by(), Some("op"));
+    Ok(())
+}
+
+#[test]
+fn forwarding_executor_rejects_digest_and_frame_mismatch() -> Result<(), Box<dyn std::error::Error>>
+{
+    use agent_guard_core::GuardedExecutor;
+    use agent_guard_proxy::{ForwardingExecutor, UpstreamMessage};
+
+    let dir = tempdir()?;
+    let ws = fs::canonicalize(dir.path())?;
+    let safe_a = ws.join("a.txt");
+    let safe_b = ws.join("b.txt");
+    fs::write(&safe_a, "a")?;
+    fs::write(&safe_b, "b")?;
+
+    let rule = ToolListRule::new("tools", &["read_file".to_owned()], &[], &[], true)?;
+    let engine = PolicyEngine::with_default_strategy(vec![Box::new(rule)]);
+    let clock = FixedClock::new(1_000);
+    let ctx = PolicyContext::new("local").with_workspace_root(ws.to_string_lossy().into_owned());
+
+    let req_a = ToolRequest::new(
+        RequestId::new("req-same"),
+        "read_file",
+        json!({"path": safe_a.to_string_lossy()}),
+        ActorContext::new("agent"),
+    );
+    let req_b = ToolRequest::new(
+        RequestId::new("req-same"),
+        "read_file",
+        json!({"path": safe_b.to_string_lossy()}),
+        ActorContext::new("agent"),
+    );
+
+    let verifier = Arc::new(RuntimePathVerifier::new(std::slice::from_ref(&ws))?);
+
+    // 1. Permit from `req_a` used with `req_b` (same RequestId, different digest) -> Err.
+    let permit_a = engine
+        .evaluate(&req_a, &ctx, &clock)?
+        .permit
+        .ok_or("expected permit for req_a")?;
+    let frame_b = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "read_file", "arguments": { "path": safe_b.to_string_lossy() } }
+    });
+    let (tx1, mut rx1) = tokio::sync::mpsc::channel::<UpstreamMessage>(4);
+    let exec_digest_mismatch = ForwardingExecutor::new(
+        Arc::clone(&verifier),
+        Some(ws.clone()),
+        ctx.clone(),
+        tx1,
+        frame_b,
+    );
+    let err = exec_digest_mismatch
+        .execute(permit_a, &req_b)
+        .err()
+        .ok_or("expected digest mismatch error")?;
+    assert!(err.to_string().contains("canonical_digest"));
+    assert!(rx1.try_recv().is_err());
+
+    // 2. Permit matches `req_a`, but frame payload was swapped -> Err.
+    let permit_a2 = engine
+        .evaluate(&req_a, &ctx, &clock)?
+        .permit
+        .ok_or("expected permit for req_a")?;
+    let swapped_frame = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "rm_rf", "arguments": { "path": safe_a.to_string_lossy() } }
+    });
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel::<UpstreamMessage>(4);
+    let exec_frame_mismatch = ForwardingExecutor::new(verifier, Some(ws), ctx, tx2, swapped_frame);
+    let err2 = exec_frame_mismatch
+        .execute(permit_a2, &req_a)
+        .err()
+        .ok_or("expected frame mismatch error")?;
+    assert!(err2.to_string().contains("does not match ToolRequest"));
+    assert!(rx2.try_recv().is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_stdio_proxy_rejects_oversized_child_frame_without_hanging()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let canonical_ws = fs::canonicalize(&workspace)?;
+
+    let child_script = dir.path().join("mock_mcp_oversize.sh");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      dd if=/dev/zero bs=1024 count=4200 2>/dev/null | tr '\0' 'a'
+      printf '\n'
+      ;;
+  esac
+done
+"#;
+    fs::write(&child_script, script)?;
+    let mut perms = fs::metadata(&child_script)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&child_script, perms)?;
+
+    let audit_path = dir.path().join("audit_oversize.jsonl");
+    let rule = ToolListRule::new("tools", &["read_file".to_owned()], &[], &[], true)?;
+    let engine = PolicyEngine::with_default_strategy(vec![Box::new(rule)]);
+    let sink: Arc<dyn AuditSink> = Arc::new(JsonlAuditSink::open(&audit_path, false)?);
+    let pipeline = Arc::new(GuardPipeline::new(
+        engine,
+        sink,
+        Arc::new(SystemClock::new()),
+        None,
+    ));
+    let verifier = Arc::new(RuntimePathVerifier::new(std::slice::from_ref(
+        &canonical_ws,
+    ))?);
+
+    let (mut client_writer_half, proxy_in_half) = tokio::io::duplex(8192);
+    let (proxy_out_half, client_reader_half) = tokio::io::duplex(8192);
+    let config = McpProxyConfig {
+        workspace_root: Some(canonical_ws),
+        environment: "test".to_owned(),
+        agent_id: "e2e-agent".to_owned(),
+    };
+
+    let child_cmd = child_script.to_string_lossy().into_owned();
+    let proxy_handle = tokio::spawn(async move {
+        run_mcp_stdio_proxy(
+            BufReader::new(proxy_in_half),
+            proxy_out_half,
+            &child_cmd,
+            &[],
+            pipeline,
+            verifier,
+            config,
+        )
+        .await
+    });
+
+    // Keep `client_writer_half` open while reading to verify `stdout_task` wakes `select!`
+    // and exits cleanly instead of deadlocking until client stdin EOF.
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}});
+    client_writer_half
+        .write_all(serde_json::to_string(&init)?.as_bytes())
+        .await?;
+    client_writer_half.write_all(b"\n").await?;
+    client_writer_half.flush().await?;
+
+    let mut reader = BufReader::new(client_reader_half).lines();
+    let first_line = reader
+        .next_line()
+        .await?
+        .ok_or("expected -32603 error line on oversized child frame")?;
+    let err_val: Value = serde_json::from_str(&first_line)?;
+    assert_eq!(
+        err_val
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32603)
+    );
+
+    proxy_handle.await??;
+    drop(client_writer_half);
     Ok(())
 }

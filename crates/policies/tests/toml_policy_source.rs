@@ -4,7 +4,7 @@ use agent_guard_core::{
     ActorContext, EvaluationStrategy, FixedClock, PolicyContext, PolicyEngine, RequestId,
     ToolRequest,
 };
-use agent_guard_policies::{LocalTomlPolicySource, PolicyError};
+use agent_guard_policies::{DEFAULT_MAX_DECODE_PASSES, LocalTomlPolicySource, PolicyError};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -119,5 +119,52 @@ deny_commands = ["rm"]
 "#;
     let err_arg = LocalTomlPolicySource::from_toml_str(invalid_arg_field);
     assert!(matches!(err_arg, Err(PolicyError::InvalidConfig { .. })));
+    Ok(())
+}
+
+#[test]
+fn toml_policy_source_exposes_runtime_path_metadata_helpers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let without_path_rules = LocalTomlPolicySource::from_toml_str(
+        r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+allowlist = ["echo"]
+"#,
+    )?;
+    assert!(!without_path_rules.has_path_traversal_rules());
+    assert!(without_path_rules.runtime_allowed_roots().is_empty());
+    assert_eq!(
+        without_path_rules.runtime_max_decode_passes(),
+        DEFAULT_MAX_DECODE_PASSES
+    );
+
+    let with_path_rules = LocalTomlPolicySource::from_toml_str(
+        r#"
+[[rules]]
+type = "path_traversal"
+id = "p1"
+allowed_roots = ["/workspace", "/tmp/shared"]
+max_decode_passes = 2
+
+[[rules]]
+type = "path_traversal"
+id = "p2"
+allowed_roots = ["/workspace", "/data"]
+max_decode_passes = 6
+"#,
+    )?;
+    assert!(with_path_rules.has_path_traversal_rules());
+    assert_eq!(
+        with_path_rules.runtime_allowed_roots(),
+        vec![
+            "/data".to_owned(),
+            "/tmp/shared".to_owned(),
+            "/workspace".to_owned(),
+        ]
+    );
+    assert_eq!(with_path_rules.runtime_max_decode_passes(), 6);
+
     Ok(())
 }

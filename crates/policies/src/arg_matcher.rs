@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use agent_guard_core::{
     Clock, CoreError, PolicyContext, PolicyRule, ReasonCode, RuleVerdict, ToolRequest,
 };
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde_json::Value;
 
 use crate::error::PolicyError;
@@ -11,8 +11,26 @@ use crate::tool_list::{ToolPatternMatcher, push_fp_bytes, push_fp_strs};
 
 const DEFAULT_MAX_JSON_DEPTH: usize = 32;
 const DEFAULT_MAX_VALUE_BYTES: usize = 65_536;
-const WRAPPER_COMMANDS: [&str; 9] = [
-    "env", "sudo", "nohup", "command", "exec", "nice", "time", "timeout", "xargs",
+const MAX_SHELL_NESTING_DEPTH: usize = 4;
+const WRAPPER_COMMANDS: [&str; 21] = [
+    "env", "sudo", "nohup", "command", "exec", "nice", "time", "timeout", "xargs", "busybox",
+    "setsid", "stdbuf", "ionice", "chrt", "taskset", "doas", "su", "runuser", "watch", "strace",
+    "ltrace",
+];
+const SHELL_INTERPRETERS: [&str; 13] = [
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "ash",
+    "fish",
+    "csh",
+    "tcsh",
+    "eval",
+    "cmd",
+    "pwsh",
+    "powershell",
 ];
 
 /// Configuration builder for `ArgMatcherRule`.
@@ -54,7 +72,8 @@ pub struct ArgMatcherRule {
     target_fields: BTreeSet<String>,
     inspect_shell_fields: BTreeSet<String>,
     denied_commands: BTreeSet<String>,
-    deny_regexes: Vec<Regex>,
+    deny_regex_set: RegexSet,
+    deny_regex_patterns: Vec<String>,
     block_shell_metacharacters: bool,
     max_json_depth: usize,
     max_value_bytes: usize,
@@ -85,14 +104,21 @@ impl ArgMatcherRule {
 
         let tool_matcher = ToolPatternMatcher::from_patterns(&cfg.tool_patterns)?;
 
-        let mut deny_regexes = Vec::with_capacity(cfg.deny_regex_patterns.len());
-        for pattern in &cfg.deny_regex_patterns {
-            let compiled = Regex::new(pattern).map_err(|e| PolicyError::InvalidPattern {
-                pattern: pattern.clone(),
-                message: e.to_string(),
-            })?;
-            deny_regexes.push(compiled);
-        }
+        let deny_regex_set = match RegexSet::new(&cfg.deny_regex_patterns) {
+            Ok(set) => set,
+            Err(set_err) => {
+                for pattern in &cfg.deny_regex_patterns {
+                    Regex::new(pattern).map_err(|e| PolicyError::InvalidPattern {
+                        pattern: pattern.clone(),
+                        message: e.to_string(),
+                    })?;
+                }
+                return Err(PolicyError::InvalidPattern {
+                    pattern: "<regex_set>".to_owned(),
+                    message: set_err.to_string(),
+                });
+            }
+        };
 
         let denied_commands: BTreeSet<String> = cfg
             .denied_commands
@@ -117,7 +143,8 @@ impl ArgMatcherRule {
             target_fields: cfg.target_fields,
             inspect_shell_fields: cfg.inspect_shell_fields,
             denied_commands,
-            deny_regexes,
+            deny_regex_set,
+            deny_regex_patterns: cfg.deny_regex_patterns,
             block_shell_metacharacters: cfg.block_shell_metacharacters,
             max_json_depth: cfg.max_json_depth,
             max_value_bytes: cfg.max_value_bytes,
@@ -177,22 +204,30 @@ impl ArgMatcherRule {
         }
 
         if is_shell_field {
-            self.inspect_shell_command(text)?;
+            self.inspect_shell_command(text, 0)?;
         }
 
         Ok(())
     }
 
     fn check_regexes(&self, text: &str) -> Result<(), String> {
-        for re in &self.deny_regexes {
-            if re.is_match(text) {
-                return Err(format!("argument matched denied pattern `{}`", re.as_str()));
-            }
+        if let Some(first_idx) = self.deny_regex_set.matches(text).iter().next() {
+            let pattern = self
+                .deny_regex_patterns
+                .get(first_idx)
+                .map_or("<unknown>", String::as_str);
+            return Err(format!("argument matched denied pattern `{pattern}`"));
         }
         Ok(())
     }
 
-    fn inspect_shell_command(&self, raw: &str) -> Result<(), String> {
+    fn inspect_shell_command(&self, raw: &str, depth: usize) -> Result<(), String> {
+        if depth > MAX_SHELL_NESTING_DEPTH {
+            return Err(format!(
+                "shell nesting depth {depth} exceeds maximum {MAX_SHELL_NESTING_DEPTH}"
+            ));
+        }
+
         if self.block_shell_metacharacters && contains_shell_metacharacters(raw) {
             return Err("shell argument contains forbidden metacharacters or chaining".to_owned());
         }
@@ -200,18 +235,24 @@ impl ArgMatcherRule {
         let segments: Vec<&str> = if self.block_shell_metacharacters {
             vec![raw]
         } else {
-            raw.split([';', '|', '&', '\n', '\r', '(', ')'])
+            raw.split([';', '|', '&', '\n', '\r', '(', ')', '`'])
                 .filter(|seg| !seg.trim().is_empty())
                 .collect()
         };
 
         for segment in segments {
-            self.inspect_shell_segment(segment)?;
+            self.inspect_shell_segment(segment, depth)?;
         }
         Ok(())
     }
 
-    fn inspect_shell_segment(&self, segment: &str) -> Result<(), String> {
+    fn inspect_shell_segment(&self, segment: &str, depth: usize) -> Result<(), String> {
+        if depth > MAX_SHELL_NESTING_DEPTH {
+            return Err(format!(
+                "shell nesting depth {depth} exceeds maximum {MAX_SHELL_NESTING_DEPTH}"
+            ));
+        }
+
         let Some(tokens) = shlex::split(segment) else {
             return Err("malformed shell quoting in argument (fail-closed)".to_owned());
         };
@@ -229,25 +270,89 @@ impl ArgMatcherRule {
 
         let mut expect_command = true;
         let mut after_wrapper = false;
-        for token in &tokens {
+        let mut idx = 0usize;
+        while let Some(token) = tokens.get(idx) {
             if !expect_command && !after_wrapper {
+                idx = idx.saturating_add(1);
                 continue;
             }
             if expect_command && is_env_assignment(token) {
+                idx = idx.saturating_add(1);
                 continue;
             }
             let cmd = extract_command_basename(token);
             if self.denied_commands.contains(&cmd) {
                 return Err(format!("denied command `{cmd}` detected in shell argument"));
             }
+            if cmd == "eval" {
+                let remaining = tokens.get(idx.saturating_add(1)..).unwrap_or(&[]);
+                let eval_script = remaining.join(" ");
+                self.inspect_shell_command(&eval_script, depth.saturating_add(1))?;
+                break;
+            }
+            if SHELL_INTERPRETERS.contains(&cmd.as_str()) {
+                let rest = tokens.get(idx.saturating_add(1)..).unwrap_or(&[]);
+                self.inspect_shell_interpreter_args(&cmd, rest, depth)?;
+                break;
+            }
             if WRAPPER_COMMANDS.contains(&cmd.as_str()) {
                 after_wrapper = true;
+                idx = idx.saturating_add(1);
                 continue;
             }
             if token.starts_with('-') {
+                idx = idx.saturating_add(1);
                 continue;
             }
             expect_command = false;
+            idx = idx.saturating_add(1);
+        }
+
+        Ok(())
+    }
+
+    fn inspect_shell_interpreter_args(
+        &self,
+        interpreter: &str,
+        rest: &[String],
+        depth: usize,
+    ) -> Result<(), String> {
+        let mut pending_command_arg = false;
+        for arg in rest {
+            if pending_command_arg {
+                if arg == "--" {
+                    continue;
+                }
+                self.inspect_shell_command(arg, depth.saturating_add(1))?;
+                pending_command_arg = false;
+                continue;
+            }
+
+            let lower = arg.to_ascii_lowercase();
+            if let Some(inline_script) = extract_inline_command_script(&lower, arg) {
+                self.inspect_shell_command(inline_script, depth.saturating_add(1))?;
+                continue;
+            }
+            if is_shell_command_flag(interpreter, arg) {
+                pending_command_arg = true;
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+
+            let arg_cmd = extract_command_basename(arg);
+            if self.denied_commands.contains(&arg_cmd) {
+                return Err(format!(
+                    "denied command `{arg_cmd}` detected in shell interpreter argument"
+                ));
+            }
+        }
+
+        if pending_command_arg {
+            return Err(format!(
+                "shell interpreter `{interpreter}` command flag missing command argument (fail-closed)"
+            ));
         }
 
         Ok(())
@@ -322,4 +427,33 @@ fn is_env_assignment(token: &str) -> bool {
 fn extract_command_basename(token: &str) -> String {
     let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
     base.to_ascii_lowercase()
+}
+
+fn is_shell_command_flag(interpreter: &str, token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "-c" | "-lc" | "-ec" | "-xc" | "--command" | "-command" | "/c" | "/k"
+    ) {
+        return true;
+    }
+    if matches!(interpreter, "pwsh" | "powershell" | "cmd") {
+        return false;
+    }
+    if let Some(flags) = token.strip_prefix('-') {
+        !flags.is_empty()
+            && !flags.starts_with('-')
+            && flags.chars().all(|c| c.is_ascii_lowercase())
+            && flags.contains('c')
+    } else {
+        false
+    }
+}
+
+fn extract_inline_command_script<'a>(lower: &str, raw: &'a str) -> Option<&'a str> {
+    if lower.starts_with("--command=") || lower.starts_with("-command=") {
+        raw.split_once('=').map(|(_, script)| script)
+    } else {
+        None
+    }
 }

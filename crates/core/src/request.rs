@@ -127,9 +127,9 @@ impl ToolRequest {
                 reason: "request id must not be empty".to_owned(),
             });
         }
-        if self.id.as_str().contains('\0') {
+        if self.id.as_str().chars().any(char::is_control) {
             return Err(CoreError::InvalidRequest {
-                reason: "request id must not contain NUL bytes".to_owned(),
+                reason: "request id must not contain control characters".to_owned(),
             });
         }
         if self.tool_name.trim().is_empty() {

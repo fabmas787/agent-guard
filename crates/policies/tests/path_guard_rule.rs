@@ -1,7 +1,10 @@
 use agent_guard_core::{
     ActorContext, FixedClock, PolicyContext, PolicyRule, RequestId, RuleVerdict, ToolRequest,
 };
-use agent_guard_policies::{PathTraversalConfig, PathTraversalGuardRule};
+use agent_guard_policies::{
+    DEFAULT_MAX_DECODE_PASSES, PathTraversalConfig, PathTraversalGuardRule,
+    decode_path_percent_layers,
+};
 use serde_json::json;
 
 fn path_rule() -> Result<PathTraversalGuardRule, Box<dyn std::error::Error>> {
@@ -136,6 +139,68 @@ fn path_guard_evasion_encoding_backslashes_nul_homoglyphs_and_nesting()
         rule.evaluate(&make_req("src/lib.rs"), &no_ws_ctx, &clock)?,
         RuleVerdict::Deny { .. }
     ));
+
+    // Expanded default path fields (`paths`, `uri`, `cwd`, `working_directory`, `filename`, `root`)
+    // must be inspected automatically.
+    let paths_array_bad = ToolRequest::new(
+        RequestId::new("req-paths-bad"),
+        "fs_read",
+        json!({"paths": ["/workspace/ok.txt", "/etc/passwd"]}),
+        ActorContext::new("agent"),
+    );
+    assert!(matches!(
+        rule.evaluate(&paths_array_bad, &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    let paths_array_ok = ToolRequest::new(
+        RequestId::new("req-paths-ok"),
+        "fs_read",
+        json!({"paths": ["/workspace/ok.txt", "/workspace/sub/ok2.txt"]}),
+        ActorContext::new("agent"),
+    );
+    assert!(matches!(
+        rule.evaluate(&paths_array_ok, &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+
+    let uri_bad = ToolRequest::new(
+        RequestId::new("req-uri-bad"),
+        "fs_read",
+        json!({"uri": "file:///etc/passwd"}),
+        ActorContext::new("agent"),
+    );
+    assert!(matches!(
+        rule.evaluate(&uri_bad, &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    for field in ["cwd", "working_directory", "filename", "root"] {
+        let mut obj = serde_json::Map::new();
+        obj.insert(field.to_owned(), json!("/etc/passwd"));
+        let field_bad = ToolRequest::new(
+            RequestId::new(format!("req-{field}-bad")),
+            "fs_read",
+            serde_json::Value::Object(obj),
+            ActorContext::new("agent"),
+        );
+        assert!(
+            matches!(
+                rule.evaluate(&field_bad, &ctx, &clock)?,
+                RuleVerdict::Deny { .. }
+            ),
+            "expected field `{field}` to be guarded by DEFAULT_PATH_FIELDS"
+        );
+    }
+
+    // Direct coverage of exported `decode_path_percent_layers` and `DEFAULT_MAX_DECODE_PASSES`.
+    assert_eq!(DEFAULT_MAX_DECODE_PASSES, 4);
+    assert_eq!(
+        decode_path_percent_layers("/workspace/hello%20world.txt", DEFAULT_MAX_DECODE_PASSES)?,
+        "/workspace/hello world.txt"
+    );
+    assert!(decode_path_percent_layers("/workspace/%2e%2e/etc/passwd", 4).is_err());
+    assert!(decode_path_percent_layers("/workspace/%252525252561", 4).is_err());
 
     Ok(())
 }

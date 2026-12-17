@@ -42,6 +42,32 @@ impl<'a> CanonicalJson<'a> {
     }
 }
 
+struct HasherWriter(Sha256);
+
+impl std::io::Write for HasherWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams JSON serialization of `value` directly into a SHA-256 hasher without
+/// allocating an intermediate byte vector, returning the lowercase hex digest.
+///
+/// Callers must pass canonicalized inputs (such as [`CanonicalJson`] or `BTreeMap`
+/// structures) when key-order invariance is required.
+pub fn sha256_canonical_json<T: serde::Serialize>(value: &T) -> Result<String, CoreError> {
+    let mut writer = HasherWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, value).map_err(|e| CoreError::Serialization {
+        message: format!("failed to encode canonical JSON: {e}"),
+    })?;
+    Ok(hex::encode(writer.0.finalize()))
+}
+
 #[derive(Serialize)]
 struct CanonicalDigestInput<'a> {
     schema_version: u32,
@@ -83,17 +109,16 @@ impl ExecutionTrace {
             context: CanonicalJson::from_value(&ctx_val),
         };
 
-        let canonical_bytes = serde_json::to_vec(&input).map_err(|e| CoreError::Serialization {
-            message: format!("failed to encode canonical JSON: {e}"),
-        })?;
-
-        let mut hasher = Sha256::new();
-        hasher.update(&canonical_bytes);
-        Ok(hex::encode(hasher.finalize()))
+        sha256_canonical_json(&input)
     }
 
     /// Recomputes the canonical digest from `request` and `context` and checks equality.
+    ///
+    /// Returns `Ok(false)` if `self.schema_version != TRACE_SCHEMA_VERSION`.
     pub fn verify_digest(&self) -> Result<bool, CoreError> {
+        if self.schema_version != TRACE_SCHEMA_VERSION {
+            return Ok(false);
+        }
         let expected = Self::compute_canonical_digest(&self.request, &self.context)?;
         Ok(self.canonical_digest == expected)
     }

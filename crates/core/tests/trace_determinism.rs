@@ -1,8 +1,9 @@
 use agent_guard_core::{
-    ActorContext, ApprovalOutcome, ApprovalReceipt, Clock, ExecutionTrace, FixedClock,
-    PolicyContext, PolicyDecision, PolicyEngine, PolicyRule, ReasonCode, RequestId, RuleVerdict,
-    ToolRequest,
+    ActorContext, ApprovalOutcome, ApprovalReceipt, CanonicalJson, Clock, ExecutionTrace,
+    FixedClock, PolicyContext, PolicyDecision, PolicyEngine, PolicyRule, ReasonCode, RequestId,
+    RuleVerdict, ToolRequest, sha256_canonical_json,
 };
+use sha2::{Digest, Sha256};
 
 struct DeterministicAllowRule;
 
@@ -157,5 +158,57 @@ fn serde_round_trip_preserves_domain_models() -> Result<(), Box<dyn std::error::
     assert_eq!(decoded_receipt, receipt);
     assert_eq!(decoded_decision.reason_code, ReasonCode::AllowedByRule);
 
+    for (code, expected_json) in [
+        (
+            ReasonCode::RuntimeVerificationBlocked,
+            "\"runtime_verification_blocked\"",
+        ),
+        (
+            ReasonCode::ApprovalDeniedOrUnavailable,
+            "\"approval_denied_or_unavailable\"",
+        ),
+    ] {
+        let encoded = serde_json::to_string(&code)?;
+        assert_eq!(encoded, expected_json);
+        let decoded: ReasonCode = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, code);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn verify_digest_rejects_mismatched_schema_version() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::new(888);
+    let engine = PolicyEngine::with_default_strategy(vec![Box::new(DeterministicAllowRule)]);
+    let req = ToolRequest::new(
+        RequestId::new("req-schema"),
+        "tool",
+        serde_json::json!({"k": "v"}),
+        ActorContext::new("agent"),
+    );
+    let ctx = PolicyContext::new("prod");
+    let outcome = engine.evaluate(&req, &ctx, &clock)?;
+    assert!(outcome.trace.verify_digest()?);
+
+    let mut trace = outcome.trace;
+    trace.schema_version = 999;
+    assert!(!trace.verify_digest()?);
+
+    Ok(())
+}
+
+#[test]
+fn sha256_canonical_json_matches_buffered_sha256() -> Result<(), Box<dyn std::error::Error>> {
+    let value: serde_json::Value =
+        serde_json::from_str(r#"{"z": [1, 2, {"b": true, "a": "hello"}], "a": 42}"#)?;
+    let canonical = CanonicalJson::from_value(&value);
+
+    let streamed = sha256_canonical_json(&canonical)?;
+    let buffered_bytes = serde_json::to_vec(&canonical)?;
+    let expected = hex::encode(Sha256::digest(&buffered_bytes));
+
+    assert_eq!(streamed, expected);
+    assert_eq!(streamed.len(), 64);
     Ok(())
 }

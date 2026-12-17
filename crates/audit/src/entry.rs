@@ -1,6 +1,5 @@
-use agent_guard_core::{CanonicalJson, ExecutionTrace};
+use agent_guard_core::{CanonicalJson, ExecutionTrace, sha256_canonical_json};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::AuditError;
 
@@ -63,13 +62,7 @@ impl AuditEntry {
             prev_hash,
             trace: CanonicalJson::from_value(&trace_val),
         };
-        let bytes = serde_json::to_vec(&input).map_err(|e| AuditError::Serialization {
-            message: format!("failed to encode canonical AuditEntry: {e}"),
-        })?;
-
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        Ok(hex::encode(hasher.finalize()))
+        Ok(sha256_canonical_json(&input)?)
     }
 }
 

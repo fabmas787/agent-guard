@@ -10,6 +10,6 @@ pub use entry::{AuditEntry, GENESIS_HASH, verify_chain};
 pub use error::AuditError;
 pub use jsonl::JsonlAuditSink;
 pub use replay::{ReplayDrift, ReplayEngine, ReplayReport};
-pub use sink::{AuditSink, InMemoryAuditSink};
+pub use sink::AuditSink;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteAuditSink;
