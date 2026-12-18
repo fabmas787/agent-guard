@@ -289,8 +289,14 @@ async fn handle_jsonrpc(State(state): State<HttpProxyState>, body: Bytes) -> Res
             namespace,
             tool_name,
             arguments,
-            ..
+            frame,
         } => {
+            let modern_result = frame
+                .get("params")
+                .and_then(|params| params.get("_meta"))
+                .and_then(|meta| meta.get("io.modelcontextprotocol/protocolVersion"))
+                .and_then(Value::as_str)
+                == Some("2026-07-28");
             let seq = state
                 .req_seq
                 .fetch_add(1, Ordering::Relaxed)
@@ -365,7 +371,12 @@ async fn handle_jsonrpc(State(state): State<HttpProxyState>, body: Bytes) -> Res
                 };
 
                 return match outcome {
-                    PipelineOutcome::Executed { trace, output, .. } => {
+                    PipelineOutcome::Executed {
+                        trace, mut output, ..
+                    } => {
+                        if modern_result && let Some(result) = output.as_object_mut() {
+                            result.insert("resultType".to_owned(), json!("complete"));
+                        }
                         let is_mcp_err = output
                             .get("isError")
                             .and_then(Value::as_bool)

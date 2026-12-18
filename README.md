@@ -60,7 +60,7 @@ Requires **Rust 1.89+** (`edition = "2024"`, `rust-version = "1.89"` in [Cargo.t
 ## Prerequisites
 
 - **Rust 1.89+** (`edition = "2024"`, `rust-version = "1.89"` in [Cargo.toml](Cargo.toml))
-- **Node.js 20+** (only when wrapping `@modelcontextprotocol/server-filesystem@2.5.0` from a desktop MCP client)
+- **Node.js 24+** (only when wrapping `@modelcontextprotocol/server-filesystem@2.5.0` from a desktop MCP client)
 
 ---
 
@@ -163,7 +163,7 @@ chmod 600 "$HOME/.config/agent-guard/policies.toml"
 
 ### 2. Configure Claude Desktop (`"mcpServers"` format)
 
-Add the pinned `@modelcontextprotocol/server-filesystem@2.5.0` server (Node.js 20+) wrapped by `agent-guard` in `claude_desktop_config.json`:
+Add the pinned `@modelcontextprotocol/server-filesystem@2.5.0` server (Node.js 24+) wrapped by `agent-guard` in `claude_desktop_config.json`:
 
 ```json
 {

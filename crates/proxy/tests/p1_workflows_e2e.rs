@@ -3118,6 +3118,10 @@ done
     );
     let r_read = find_resp_by_id(&resps_m, 3).ok_or("missing read resp")?;
     assert!(r_read.to_string().contains("hello discover"));
+    assert_eq!(
+        r_read.pointer("/result/resultType").and_then(Value::as_str),
+        Some("complete")
+    );
     let r_unk = find_resp_by_id(&resps_m, 4).ok_or("missing unknown resp")?;
     assert_eq!(
         r_unk
@@ -3197,6 +3201,12 @@ done
     assert!(r_init_l.get("result").is_some());
     let r_read_l = find_resp_by_id(&resps_l, 3).ok_or("missing legacy read resp")?;
     assert!(r_read_l.to_string().contains("hello discover"));
+    assert_eq!(
+        r_read_l
+            .pointer("/result/resultType")
+            .and_then(Value::as_str),
+        None
+    );
 
     let replay_l = StdCommand::new(bin)
         .args(["replay", "--policy"])

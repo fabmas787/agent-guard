@@ -622,8 +622,16 @@ where
                 namespace,
                 tool_name,
                 arguments,
-                ..
+                frame,
             } => {
+                // A modern request carries its version on the individual call.
+                // Discovery alone is not enough: a client can fall back to initialize.
+                let modern_result = frame
+                    .get("params")
+                    .and_then(|params| params.get("_meta"))
+                    .and_then(|meta| meta.get("io.modelcontextprotocol/protocolVersion"))
+                    .and_then(Value::as_str)
+                    == Some("2026-07-28");
                 req_seq = req_seq.saturating_add(1);
                 let req_id = RequestId::new(format_request_id("mcp", &rpc_id, req_seq));
                 let id_key = rpc_id_key(&rpc_id);
@@ -700,6 +708,7 @@ where
                         rpc_id.clone(),
                         id_key.clone(),
                         session_clone,
+                        modern_result,
                         ws_root,
                         fs_boundary,
                         fs_limits,
@@ -832,6 +841,7 @@ async fn handle_guarded_tool_request<W: AsyncWrite + Unpin + Send + 'static>(
     rpc_id: Value,
     id_key: String,
     session_id: String,
+    modern_result: bool,
     workspace_root: Option<PathBuf>,
     fs_boundary: FsBoundaryMode,
     fs_limits: FsLimits,
@@ -872,7 +882,10 @@ async fn handle_guarded_tool_request<W: AsyncWrite + Unpin + Send + 'static>(
 
         let trace_digest = outcome.trace().canonical_digest.clone();
         match outcome {
-            PipelineOutcome::Executed { output, .. } => {
+            PipelineOutcome::Executed { mut output, .. } => {
+                if modern_result && let Some(result) = output.as_object_mut() {
+                    result.insert("resultType".to_owned(), json!("complete"));
+                }
                 let is_mcp_err = output
                     .get("isError")
                     .and_then(Value::as_bool)
