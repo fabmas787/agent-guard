@@ -23,7 +23,7 @@ Clone the repository and run the standalone POSIX `sh` demo from the checkout ro
 ```sh
 git clone https://github.com/fabmas787/agent-guard.git
 cd agent-guard
-git switch --detach v0.2.1
+git switch --detach v0.2.2
 sh examples/demo.sh
 ```
 
@@ -48,7 +48,7 @@ Replay complete: total=4, matched=4, drifts=0
 ```sh
 git clone https://github.com/fabmas787/agent-guard.git
 cd agent-guard
-git switch --detach v0.2.1
+git switch --detach v0.2.2
 cargo install --locked --path crates/proxy
 agent-guard --version
 ```
