@@ -1,0 +1,21 @@
+# Legacy policy fixture demonstrating `agent-guard doctor` mismatch diagnostics
+# (uses legacy `list_dir` instead of `@modelcontextprotocol/server-filesystem`'s `list_directory`).
+
+[[rules]]
+type = "tool_list"
+id = "legacy-tool-list"
+allowlist = [
+  "read_file",
+  "list_dir",
+]
+require_approval = [
+  "write_file",
+]
+case_insensitive = true
+
+[[rules]]
+type = "path_traversal"
+id = "legacy-path-jail"
+tool_patterns = ["read_file", "list_dir", "write_file"]
+allowed_roots = ["/workspace"]
+protect_control_files = false

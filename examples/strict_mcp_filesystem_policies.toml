@@ -1,0 +1,74 @@
+# Strict MCP Filesystem Profile for `agent-guard`
+#
+# Recommended control-file placement: keep this policy file, the audit log,
+# HMAC key, checkpoint, and approval socket OUTSIDE `/workspace`
+# (for example under `~/.config/agent-guard/` or `/var/lib/agent-guard/`).
+
+[[rules]]
+type = "tool_list"
+id = "strict-mcp-fs-tools"
+allowlist = [
+  "read_file",
+  "read_text_file",
+  "read_multiple_files",
+  "list_directory",
+  "list_directory_with_sizes",
+  "directory_tree",
+  "search_files",
+  "get_file_info",
+  "list_allowed_directories",
+  "read_media_file",
+]
+denylist = [
+  "rm_rf",
+  "format_disk",
+  "shell::exec_raw",
+]
+require_approval = [
+  "write_file",
+  "append_file",
+  "edit_file",
+  "create_directory",
+  "move_file",
+  "copy_file",
+  "delete_file",
+]
+case_insensitive = true
+
+[[rules]]
+type = "path_traversal"
+id = "strict-mcp-fs-path-jail"
+tool_patterns = [
+  "read_file",
+  "read_text_file",
+  "read_multiple_files",
+  "list_dir",
+  "list_directory",
+  "list_directory_with_sizes",
+  "directory_tree",
+  "search_files",
+  "get_file_info",
+  "list_allowed_directories",
+  "read_media_file",
+  "write_file",
+  "append_file",
+  "edit_file",
+  "create_directory",
+  "move_file",
+  "copy_file",
+  "delete_file",
+]
+allowed_roots = ["/workspace"]
+protect_control_files = true
+case_insensitive_reserved = true
+max_decode_passes = 4
+max_json_depth = 16
+
+[[rules]]
+type = "rate_budget"
+id = "strict-mcp-fs-rate-budget"
+window_ns = 60000000000
+max_calls_per_window = 120
+max_total_cost_units = 1000
+default_cost_per_call = 1
+scope = "per_actor"
