@@ -6,9 +6,11 @@ use serde_json::{Value, json};
 use crate::pipeline::PipelineOutcome;
 
 /// Safe, read-only/control MCP JSON-RPC methods permitted to pass through without
-/// tool execution policy evaluation.
-pub const SAFE_CONTROL_METHODS: [&str; 9] = [
+/// tool execution policy evaluation. Includes `server/discover` for MCP `2026-07-28`
+/// version negotiation and capability discovery.
+pub const SAFE_CONTROL_METHODS: [&str; 10] = [
     "initialize",
+    "server/discover",
     "notifications/initialized",
     "notifications/cancelled",
     "ping",
@@ -689,6 +691,30 @@ mod tests {
             }
             ClassifiedRpc::ControlPassthrough { .. } => {
                 return Err("tools/call must not passthrough".into());
+            }
+        }
+
+        let discover = classify_jsonrpc_message(
+            r#"{"jsonrpc":"2.0","id":9,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+        )
+        .map_err(|_| "expected server/discover to classify")?;
+        assert!(matches!(discover, ClassifiedRpc::ControlPassthrough { .. }));
+
+        let unknown = classify_jsonrpc_message(
+            r#"{"jsonrpc":"2.0","id":10,"method":"server/unknown","params":{}}"#,
+        )
+        .map_err(|_| "expected server/unknown to classify")?;
+        match unknown {
+            ClassifiedRpc::GuardedTool {
+                namespace,
+                tool_name,
+                ..
+            } => {
+                assert_eq!(namespace, Some("mcp"));
+                assert_eq!(tool_name, "server/unknown");
+            }
+            ClassifiedRpc::ControlPassthrough { .. } => {
+                return Err("server/unknown must not passthrough".into());
             }
         }
 

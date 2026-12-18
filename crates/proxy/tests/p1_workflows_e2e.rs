@@ -446,12 +446,20 @@ async fn p0_2_pinned_mcp_server_filesystem_integration() -> Result<(), Box<dyn s
     let frames = [
         json!({
             "jsonrpc": "2.0",
+            "id": 0,
+            "method": "server/discover",
+            "params": {
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "agent-guard-test", "version": "0.1.0" }
+                "clientInfo": { "name": "agent-guard-test", "version": "0.2.1" }
             }
         }),
         json!({
@@ -481,7 +489,7 @@ async fn p0_2_pinned_mcp_server_filesystem_integration() -> Result<(), Box<dyn s
     let (client_out_tx, mut client_out_rx) = tokio::io::duplex(64 * 1024);
     let args = vec![
         "-y".to_owned(),
-        "@modelcontextprotocol/server-filesystem@2.4.3".to_owned(),
+        "@modelcontextprotocol/server-filesystem@2.5.0".to_owned(),
         ws.to_string_lossy().into_owned(),
     ];
     run_mcp_stdio_proxy(
@@ -502,6 +510,16 @@ async fn p0_2_pinned_mcp_server_filesystem_integration() -> Result<(), Box<dyn s
     let mut out_str = String::new();
     client_out_rx.read_to_string(&mut out_str).await?;
     let resps = parse_ndjson_lines(&out_str)?;
+
+    let discover_resp = find_resp_by_id(&resps, 0).ok_or("missing server/discover response")?;
+    assert_ne!(
+        discover_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32001),
+        "server/discover must not be policy-denied"
+    );
 
     let init_resp = find_resp_by_id(&resps, 1).ok_or("missing initialize response")?;
     assert!(init_resp.get("result").is_some());
@@ -2620,6 +2638,573 @@ allowed_roots = ["{}"]
         "socket file remained after HTTP SIGTERM"
     );
     assert!(!tok_path.exists(), "token file remained after HTTP SIGTERM");
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_rate_budget_persists_across_restarts_and_replays_cleanly_jsonl()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let ws = fs::canonicalize(dir.path())?;
+    let sample = ws.join("sample.txt");
+    fs::write(&sample, "quota test")?;
+    let policy_path = ws.join("policies.toml");
+    let looser_policy_path = ws.join("policies_looser.toml");
+    let audit_path = ws.join("audit.jsonl");
+    let key_path = ws.join("hmac.key");
+    let cp_path = ws.join("audit.checkpoint");
+    fs::write(&key_path, b"0123456789abcdef0123456789abcdef")?;
+
+    let write_policy = |limit: u64| {
+        format!(
+            r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+allowlist = ["read_text_file"]
+
+[[rules]]
+type = "path_traversal"
+id = "paths"
+tool_patterns = ["*"]
+allowed_roots = ["{}"]
+
+[[rules]]
+type = "rate_budget"
+id = "quota"
+window_ns = 60000000000
+max_calls_per_window = {limit}
+default_cost_per_call = 1
+scope = "per_actor"
+"#,
+            ws.display()
+        )
+    };
+    fs::write(&policy_path, write_policy(1))?;
+    fs::write(&looser_policy_path, write_policy(5))?;
+
+    let child_script = ws.join("noop_quota.sh");
+    fs::write(
+        &child_script,
+        "#!/bin/sh\nwhile IFS= read -r _; do :; done\n",
+    )?;
+    let mut perms = fs::metadata(&child_script)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&child_script, perms)?;
+
+    let bin = env!("CARGO_BIN_EXE_agent-guard");
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "read_text_file", "arguments": { "path": sample.to_string_lossy() } }
+    });
+    let payload = format!("{}\n", serde_json::to_string(&req)?);
+
+    let run_once = || -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        let mut child = StdCommand::new(bin)
+            .args(["proxy", "--policy"])
+            .arg(&policy_path)
+            .arg("--audit")
+            .arg(&audit_path)
+            .arg("--hmac-key-file")
+            .arg(&key_path)
+            .arg("--checkpoint")
+            .arg(&cp_path)
+            .arg("--agent-id")
+            .arg("alice")
+            .arg("--workspace-root")
+            .arg(&ws)
+            .arg("--allowed-root")
+            .arg(&ws)
+            .arg("--")
+            .arg(&child_script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(payload.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        assert!(
+            out.status.success(),
+            "proxy failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        parse_ndjson_lines(&String::from_utf8_lossy(&out.stdout))
+    };
+
+    let res1 = run_once()?;
+    assert!(
+        find_resp_by_id(&res1, 1)
+            .and_then(|v| v.get("result"))
+            .is_some(),
+        "expected 1st read allowed: {res1:?}"
+    );
+
+    let res2 = run_once()?;
+    let r2 = find_resp_by_id(&res2, 1).ok_or("missing 2nd response")?;
+    assert_eq!(
+        r2.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32001),
+        "expected 2nd read denied by persisted quota: {r2}"
+    );
+    assert!(
+        r2.to_string().contains("rate limit exceeded"),
+        "expected rate limit message: {r2}"
+    );
+
+    let replay_ok = StdCommand::new(bin)
+        .args(["replay", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_path)
+        .arg("--hmac-key-file")
+        .arg(&key_path)
+        .arg("--checkpoint")
+        .arg(&cp_path)
+        .arg("--json")
+        .output()?;
+    assert!(
+        replay_ok.status.success(),
+        "replay failed: {}",
+        String::from_utf8_lossy(&replay_ok.stderr)
+    );
+    let rep_json: Value = serde_json::from_slice(&replay_ok.stdout)?;
+    assert_eq!(
+        rep_json.get("total_entries").and_then(Value::as_u64),
+        Some(2)
+    );
+    assert_eq!(rep_json.get("matched").and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        rep_json
+            .get("drifts")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let replay_drift = StdCommand::new(bin)
+        .args(["replay", "--policy"])
+        .arg(&looser_policy_path)
+        .arg("--audit")
+        .arg(&audit_path)
+        .arg("--hmac-key-file")
+        .arg(&key_path)
+        .arg("--checkpoint")
+        .arg(&cp_path)
+        .arg("--json")
+        .output()?;
+    assert!(!replay_drift.status.success());
+    let drift_json: Value = serde_json::from_slice(&replay_drift.stdout)?;
+    assert_eq!(
+        drift_json
+            .get("drifts")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn proxy_rate_budget_persists_across_restarts_and_replays_cleanly_sqlite()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let ws = fs::canonicalize(dir.path())?;
+    let sample = ws.join("sample.txt");
+    fs::write(&sample, "quota sqlite test")?;
+    let policy_path = ws.join("policies.toml");
+    let looser_policy_path = ws.join("policies_looser.toml");
+    let audit_path = ws.join("audit.db");
+    let key_path = ws.join("hmac.key");
+    let cp_path = ws.join("audit.checkpoint");
+    fs::write(&key_path, b"0123456789abcdef0123456789abcdef")?;
+
+    let write_policy = |limit: u64| {
+        format!(
+            r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+allowlist = ["read_text_file"]
+
+[[rules]]
+type = "path_traversal"
+id = "paths"
+tool_patterns = ["*"]
+allowed_roots = ["{}"]
+
+[[rules]]
+type = "rate_budget"
+id = "quota"
+window_ns = 60000000000
+max_calls_per_window = {limit}
+default_cost_per_call = 1
+scope = "per_actor"
+"#,
+            ws.display()
+        )
+    };
+    fs::write(&policy_path, write_policy(1))?;
+    fs::write(&looser_policy_path, write_policy(5))?;
+
+    let child_script = ws.join("noop_quota_sq.sh");
+    fs::write(
+        &child_script,
+        "#!/bin/sh\nwhile IFS= read -r _; do :; done\n",
+    )?;
+    let mut perms = fs::metadata(&child_script)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&child_script, perms)?;
+
+    let bin = env!("CARGO_BIN_EXE_agent-guard");
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "read_text_file", "arguments": { "path": sample.to_string_lossy() } }
+    });
+    let payload = format!("{}\n", serde_json::to_string(&req)?);
+
+    let run_once = || -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        let mut child = StdCommand::new(bin)
+            .args(["proxy", "--sqlite", "--policy"])
+            .arg(&policy_path)
+            .arg("--audit")
+            .arg(&audit_path)
+            .arg("--hmac-key-file")
+            .arg(&key_path)
+            .arg("--checkpoint")
+            .arg(&cp_path)
+            .arg("--agent-id")
+            .arg("alice")
+            .arg("--workspace-root")
+            .arg(&ws)
+            .arg("--allowed-root")
+            .arg(&ws)
+            .arg("--")
+            .arg(&child_script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(payload.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        assert!(
+            out.status.success(),
+            "sqlite proxy failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        parse_ndjson_lines(&String::from_utf8_lossy(&out.stdout))
+    };
+
+    let res1 = run_once()?;
+    assert!(
+        find_resp_by_id(&res1, 1)
+            .and_then(|v| v.get("result"))
+            .is_some()
+    );
+
+    let res2 = run_once()?;
+    let r2 = find_resp_by_id(&res2, 1).ok_or("missing 2nd sqlite response")?;
+    assert_eq!(
+        r2.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32001)
+    );
+
+    let replay_ok = StdCommand::new(bin)
+        .args(["replay", "--sqlite", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_path)
+        .arg("--hmac-key-file")
+        .arg(&key_path)
+        .arg("--checkpoint")
+        .arg(&cp_path)
+        .arg("--json")
+        .output()?;
+    assert!(
+        replay_ok.status.success(),
+        "sqlite replay failed: {}",
+        String::from_utf8_lossy(&replay_ok.stderr)
+    );
+    let rep_json: Value = serde_json::from_slice(&replay_ok.stdout)?;
+    assert_eq!(
+        rep_json.get("total_entries").and_then(Value::as_u64),
+        Some(2)
+    );
+    assert_eq!(rep_json.get("matched").and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        rep_json
+            .get("drifts")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let replay_drift = StdCommand::new(bin)
+        .args(["replay", "--sqlite", "--policy"])
+        .arg(&looser_policy_path)
+        .arg("--audit")
+        .arg(&audit_path)
+        .arg("--hmac-key-file")
+        .arg(&key_path)
+        .arg("--checkpoint")
+        .arg(&cp_path)
+        .arg("--json")
+        .output()?;
+    assert!(!replay_drift.status.success());
+    let drift_json: Value = serde_json::from_slice(&replay_drift.stdout)?;
+    assert_eq!(
+        drift_json
+            .get("drifts")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_stdio_supports_2026_07_28_server_discover_and_fallback_while_denying_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let ws = fs::canonicalize(dir.path())?;
+    let sample = ws.join("hello.txt");
+    fs::write(&sample, "hello discover")?;
+    let policy_path = ws.join("policies.toml");
+    fs::write(
+        &policy_path,
+        format!(
+            r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+allowlist = ["read_text_file"]
+
+[[rules]]
+type = "path_traversal"
+id = "paths"
+tool_patterns = ["*"]
+allowed_roots = ["{}"]
+"#,
+            ws.display()
+        ),
+    )?;
+
+    let modern_child = ws.join("modern_mcp.sh");
+    fs::write(
+        &modern_child,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"server/discover"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"mock-modern","version":"1.0.0"}}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_text_file"},{"name":"delete_directory"}]}}'
+      ;;
+  esac
+done
+"#,
+    )?;
+    let mut perms = fs::metadata(&modern_child)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&modern_child, perms)?;
+
+    let legacy_child = ws.join("legacy_mcp.sh");
+    fs::write(
+        &legacy_child,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"server/discover"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+      ;;
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mock-legacy","version":"1.0.0"}}}'
+      ;;
+  esac
+done
+"#,
+    )?;
+    let mut perms2 = fs::metadata(&legacy_child)?.permissions();
+    perms2.set_mode(0o755);
+    fs::set_permissions(&legacy_child, perms2)?;
+
+    let bin = env!("CARGO_BIN_EXE_agent-guard");
+
+    // Case A: Modern 2026-07-28 pinned negotiation + filtered tools/list + local read + unknown denied.
+    let audit_modern = ws.join("audit_modern.jsonl");
+    let modern_frames = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "read_text_file",
+                "arguments": { "path": sample.to_string_lossy() },
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "server/unknown", "params": {} }),
+    ];
+    let mut modern_in = String::new();
+    for f in &modern_frames {
+        modern_in.push_str(&serde_json::to_string(f)?);
+        modern_in.push('\n');
+    }
+    let mut child_m = StdCommand::new(bin)
+        .args(["proxy", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_modern)
+        .arg("--filter-tools-list")
+        .arg("--workspace-root")
+        .arg(&ws)
+        .arg("--allowed-root")
+        .arg(&ws)
+        .arg("--")
+        .arg(&modern_child)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child_m.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(modern_in.as_bytes())?;
+    }
+    let out_m = child_m.wait_with_output()?;
+    assert!(out_m.status.success());
+    let resps_m = parse_ndjson_lines(&String::from_utf8_lossy(&out_m.stdout))?;
+    let r_disc = find_resp_by_id(&resps_m, 1).ok_or("missing discover resp")?;
+    assert!(r_disc.get("result").is_some(), "discover failed: {r_disc}");
+    let r_list = find_resp_by_id(&resps_m, 2).ok_or("missing list resp")?;
+    let tools = r_list
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(Value::as_array)
+        .ok_or("missing tools")?;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        tools
+            .first()
+            .and_then(|t| t.get("name"))
+            .and_then(Value::as_str),
+        Some("read_text_file")
+    );
+    let r_read = find_resp_by_id(&resps_m, 3).ok_or("missing read resp")?;
+    assert!(r_read.to_string().contains("hello discover"));
+    let r_unk = find_resp_by_id(&resps_m, 4).ok_or("missing unknown resp")?;
+    assert_eq!(
+        r_unk
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32001)
+    );
+    assert!(r_unk.to_string().contains("default_deny_no_matching_rule"));
+
+    let replay_m = StdCommand::new(bin)
+        .args(["replay", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_modern)
+        .output()?;
+    assert!(replay_m.status.success());
+
+    // Case B: Auto fallback when legacy child answers -32601 to server/discover.
+    let audit_legacy = ws.join("audit_legacy.jsonl");
+    let legacy_frames = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0.0" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "read_text_file", "arguments": { "path": sample.to_string_lossy() } }
+        }),
+    ];
+    let mut legacy_in = String::new();
+    for f in &legacy_frames {
+        legacy_in.push_str(&serde_json::to_string(f)?);
+        legacy_in.push('\n');
+    }
+    let mut child_l = StdCommand::new(bin)
+        .args(["proxy", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_legacy)
+        .arg("--workspace-root")
+        .arg(&ws)
+        .arg("--allowed-root")
+        .arg(&ws)
+        .arg("--")
+        .arg(&legacy_child)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child_l.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(legacy_in.as_bytes())?;
+    }
+    let out_l = child_l.wait_with_output()?;
+    assert!(out_l.status.success());
+    let resps_l = parse_ndjson_lines(&String::from_utf8_lossy(&out_l.stdout))?;
+    let r_disc_l = find_resp_by_id(&resps_l, 1).ok_or("missing legacy discover resp")?;
+    assert_eq!(
+        r_disc_l
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32601),
+        "expected server -32601 passthrough, got: {r_disc_l}"
+    );
+    let r_init_l = find_resp_by_id(&resps_l, 2).ok_or("missing legacy init resp")?;
+    assert!(r_init_l.get("result").is_some());
+    let r_read_l = find_resp_by_id(&resps_l, 3).ok_or("missing legacy read resp")?;
+    assert!(r_read_l.to_string().contains("hello discover"));
+
+    let replay_l = StdCommand::new(bin)
+        .args(["replay", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_legacy)
+        .output()?;
+    assert!(replay_l.status.success());
 
     Ok(())
 }

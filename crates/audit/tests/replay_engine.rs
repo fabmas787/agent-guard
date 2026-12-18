@@ -505,3 +505,254 @@ fn replay_engine_detects_drift_for_orphan_and_duplicate_closure_traces()
 
     Ok(())
 }
+
+#[test]
+fn hydrate_engine_preserves_window_total_and_avoids_approval_double_count()
+-> Result<(), Box<dyn std::error::Error>> {
+    use agent_guard_core::{
+        DecisionKind, ExecutionTrace, PolicyDecision, ReasonCode, TRACE_SCHEMA_VERSION,
+    };
+
+    let make_engine =
+        |max_window: u64, max_total: u64| -> Result<PolicyEngine, Box<dyn std::error::Error>> {
+            let mut cfg = RateBudgetConfig::new("budget", 1_000);
+            cfg.max_calls_per_window = Some(max_window);
+            cfg.max_total_calls = Some(max_total);
+            cfg.scope = BudgetScope::PerActor;
+            let tools = ToolListRule::new(
+                "tools",
+                &["read_file".to_owned()],
+                &[],
+                &["write_file".to_owned()],
+                true,
+            )?;
+            Ok(PolicyEngine::new(
+                vec![Box::new(RateBudgetRule::from_config(cfg)?), Box::new(tools)],
+                EvaluationStrategy::ShortCircuitOnDeny,
+            ))
+        };
+
+    let dir = tempdir()?;
+    let log_path = dir.path().join("hydrate.jsonl");
+    let sink = JsonlAuditSink::open(&log_path, false)?;
+    let clock = FixedClock::new(1_000);
+    let ctx = PolicyContext::new("local");
+
+    let live1 = make_engine(2, 3)?;
+    // 1st call: write_file -> RequireApproval + synthetic ApprovedByHuman follow-up.
+    // Must count as 1 call, NOT 2!
+    let r1 = ToolRequest::new(
+        RequestId::new("h1"),
+        "write_file",
+        json!({"path": "/workspace/a.txt", "content": "x"}),
+        ActorContext::new("alice"),
+    );
+    let eval1 = live1.evaluate(&r1, &ctx, &clock)?;
+    assert!(eval1.decision.requires_approval());
+    sink.append(&eval1.trace)?;
+    sink.append(&ExecutionTrace {
+        schema_version: TRACE_SCHEMA_VERSION,
+        timestamp_ns: 1_010,
+        request: r1,
+        context: ctx.clone(),
+        decision: PolicyDecision {
+            kind: DecisionKind::Allow,
+            reason_code: ReasonCode::ApprovedByHuman,
+            reason: "approved".to_owned(),
+            deciding_rule_id: None,
+        },
+        rule_hits: vec![],
+        canonical_digest: eval1.trace.canonical_digest,
+        approval_evidence: None,
+    })?;
+    sink.flush()?;
+
+    // Restart with fresh engine hydrated from log.
+    let live2 = make_engine(2, 3)?;
+    let hydrated = ReplayEngine::hydrate_engine_from_jsonl(&live2, &log_path, 1024 * 1024)?;
+    assert_eq!(hydrated, 1);
+
+    // 2nd call in same window -> still allowed (only 1 counted so far).
+    clock.set_ns(1_100);
+    let r2 = ToolRequest::new(
+        RequestId::new("h2"),
+        "read_file",
+        json!({"path": "/workspace/a.txt"}),
+        ActorContext::new("alice"),
+    );
+    let eval2 = live2.evaluate(&r2, &ctx, &clock)?;
+    assert!(eval2.decision.is_allowed());
+    sink.append(&eval2.trace)?;
+
+    // 3rd call in same window -> denied by max_calls_per_window=2.
+    clock.set_ns(1_200);
+    let r3 = ToolRequest::new(
+        RequestId::new("h3"),
+        "read_file",
+        json!({"path": "/workspace/a.txt"}),
+        ActorContext::new("alice"),
+    );
+    let eval3 = live2.evaluate(&r3, &ctx, &clock)?;
+    assert!(eval3.decision.is_denied());
+    sink.append(&eval3.trace)?;
+
+    // 4th call after window reset (t=2_100 >= 1_000 + 1_000) -> allowed (total_calls=3 == max_total).
+    clock.set_ns(2_100);
+    let r4 = ToolRequest::new(
+        RequestId::new("h4"),
+        "read_file",
+        json!({"path": "/workspace/a.txt"}),
+        ActorContext::new("alice"),
+    );
+    let eval4 = live2.evaluate(&r4, &ctx, &clock)?;
+    assert!(eval4.decision.is_allowed());
+    sink.append(&eval4.trace)?;
+
+    // 5th call in new window -> denied by max_total_calls=3.
+    clock.set_ns(2_200);
+    let r5 = ToolRequest::new(
+        RequestId::new("h5"),
+        "read_file",
+        json!({"path": "/workspace/a.txt"}),
+        ActorContext::new("alice"),
+    );
+    let eval5 = live2.evaluate(&r5, &ctx, &clock)?;
+    assert!(eval5.decision.is_denied());
+    sink.append(&eval5.trace)?;
+    sink.flush()?;
+
+    // Verify replay across the combined multi-restart log reports zero drifts
+    // (aside from synthetic unsigned ApprovedByHuman which has no HMAC key here).
+    let live3 = make_engine(2, 3)?;
+    assert_eq!(
+        ReplayEngine::hydrate_engine_from_jsonl(&live3, &log_path, 1024 * 1024)?,
+        5
+    );
+    clock.set_ns(3_500);
+    let eval6 = live3.evaluate(
+        &ToolRequest::new(
+            RequestId::new("h6"),
+            "read_file",
+            json!({"path": "/workspace/a.txt"}),
+            ActorContext::new("alice"),
+        ),
+        &ctx,
+        &clock,
+    )?;
+    assert!(eval6.decision.is_denied());
+
+    // Confirm a clean allow/deny multi-restart log replays with 0 drifts.
+    let clean_path = dir.path().join("clean_hydrate.jsonl");
+    let clean_sink = JsonlAuditSink::open(&clean_path, false)?;
+    let c1 = make_engine(1, 2)?;
+    clock.set_ns(10_000);
+    let ce1 = c1.evaluate(
+        &ToolRequest::new(
+            RequestId::new("c1"),
+            "read_file",
+            json!({}),
+            ActorContext::new("bob"),
+        ),
+        &ctx,
+        &clock,
+    )?;
+    assert!(ce1.decision.is_allowed());
+    clean_sink.append(&ce1.trace)?;
+    clean_sink.flush()?;
+
+    let c2 = make_engine(1, 2)?;
+    assert_eq!(
+        ReplayEngine::hydrate_engine_from_jsonl(&c2, &clean_path, 1024 * 1024)?,
+        1
+    );
+    clock.set_ns(10_100);
+    let ce2 = c2.evaluate(
+        &ToolRequest::new(
+            RequestId::new("c2"),
+            "read_file",
+            json!({}),
+            ActorContext::new("bob"),
+        ),
+        &ctx,
+        &clock,
+    )?;
+    assert!(ce2.decision.is_denied());
+    clean_sink.append(&ce2.trace)?;
+    clean_sink.flush()?;
+
+    let report = ReplayEngine::replay_jsonl_file(&make_engine(1, 2)?, &clean_path)?;
+    assert!(report.is_clean());
+    assert_eq!(report.total_entries, 2);
+
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn hydrate_engine_from_sqlite_persists_quota_across_restarts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use agent_guard_audit::SqliteAuditSink;
+
+    let make_engine = |max_window: u64| -> Result<PolicyEngine, Box<dyn std::error::Error>> {
+        let mut cfg = RateBudgetConfig::new("budget", 60_000_000_000);
+        cfg.max_calls_per_window = Some(max_window);
+        cfg.scope = BudgetScope::PerActor;
+        let tools = ToolListRule::new("tools", &["read_file".to_owned()], &[], &[], true)?;
+        Ok(PolicyEngine::new(
+            vec![Box::new(RateBudgetRule::from_config(cfg)?), Box::new(tools)],
+            EvaluationStrategy::ShortCircuitOnDeny,
+        ))
+    };
+
+    let dir = tempdir()?;
+    let db_path = dir.path().join("audit.db");
+    let sink = SqliteAuditSink::open(&db_path, false)?;
+    let clock = FixedClock::new(100_000);
+    let ctx = PolicyContext::new("local");
+
+    let e1 = make_engine(1)?;
+    let out1 = e1.evaluate(
+        &ToolRequest::new(
+            RequestId::new("s1"),
+            "read_file",
+            json!({}),
+            ActorContext::new("alice"),
+        ),
+        &ctx,
+        &clock,
+    )?;
+    assert!(out1.decision.is_allowed());
+    sink.append(&out1.trace)?;
+    sink.flush()?;
+    drop(sink);
+
+    let e2 = make_engine(1)?;
+    assert_eq!(
+        ReplayEngine::hydrate_engine_from_sqlite(&e2, &db_path, 1024 * 1024)?,
+        1
+    );
+    clock.set_ns(200_000);
+    let out2 = e2.evaluate(
+        &ToolRequest::new(
+            RequestId::new("s2"),
+            "read_file",
+            json!({}),
+            ActorContext::new("alice"),
+        ),
+        &ctx,
+        &clock,
+    )?;
+    assert!(out2.decision.is_denied());
+    let sink2 = SqliteAuditSink::open(&db_path, false)?;
+    sink2.append(&out2.trace)?;
+    sink2.flush()?;
+    drop(sink2);
+
+    let ok_report = ReplayEngine::replay_sqlite_file(&make_engine(1)?, &db_path)?;
+    assert!(ok_report.is_clean());
+    assert_eq!(ok_report.total_entries, 2);
+
+    let drift_report = ReplayEngine::replay_sqlite_file(&make_engine(5)?, &db_path)?;
+    assert_eq!(drift_report.drifts.len(), 1);
+    Ok(())
+}

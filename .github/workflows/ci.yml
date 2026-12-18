@@ -12,7 +12,7 @@ env:
 
 jobs:
   ci:
-    name: Format, Clippy & Test
+    name: Format, Clippy & Test (Ubuntu)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -53,6 +53,52 @@ jobs:
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           cargo test --locked --workspace --all-features
 
+      - name: Run standalone demo
+        run: sh examples/demo.sh
+
+  macos:
+    name: Clippy, Test & Demo (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check & test workspace (all features)
+        run: |
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
+
+      - name: Run standalone demo
+        run: sh examples/demo.sh
+
+  msrv:
+    name: MSRV Check & Test (Rust 1.89.0)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust 1.89.0
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.89.0"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check & test workspace (all features)
+        run: |
+          cargo check --locked --workspace --all-features
+          cargo test --locked --workspace --all-features
+
   security-audit:
     name: Dependency Advisory Audit
     runs-on: ubuntu-latest
@@ -67,3 +113,24 @@ jobs:
 
       - name: Run cargo audit
         run: cargo audit
+
+  mcp-real-server:
+    name: Real MCP Filesystem Server Integration
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Run pinned @modelcontextprotocol/server-filesystem integration test
+        run: |
+          cargo test --locked --workspace --all-features \
+            p0_2_pinned_mcp_server_filesystem_integration -- --ignored --exact

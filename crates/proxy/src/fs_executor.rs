@@ -783,12 +783,31 @@ impl GuardedFsExecutor {
             sym_meta
         };
 
+        let created = format_system_time_utc(meta.created());
+        let modified = format_system_time_utc(meta.modified());
+        let accessed = format_system_time_utc(meta.accessed());
+        #[cfg(unix)]
+        let permissions = {
+            use cap_std::fs::MetadataExt;
+            format!("{:04o}", meta.mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let permissions = if meta.permissions().readonly() {
+            "readonly".to_owned()
+        } else {
+            "read-write".to_owned()
+        };
+
         let text = format!(
-            "size: {}\nisDirectory: {}\nisFile: {}\nisSymlink: {}\nreadonly: {}",
+            "size: {}\ncreated: {}\nmodified: {}\naccessed: {}\nisDirectory: {}\nisFile: {}\nisSymlink: {}\npermissions: {}\nreadonly: {}",
             meta.len(),
+            created,
+            modified,
+            accessed,
             meta.is_dir(),
             meta.is_file(),
             meta.is_symlink(),
+            permissions,
             meta.permissions().readonly()
         );
         Ok(text_tool_result(text))
@@ -990,20 +1009,12 @@ impl GuardedFsExecutor {
                 })?;
         }
 
+        let path_label = target.rel.to_string_lossy();
+        let diff = format_unified_diff(&path_label, &original, &updated, MAX_DIFF_BYTES);
         let summary = if dry_run {
-            format!(
-                "(dryRun) {} edit(s) matched; {} -> {} bytes",
-                parsed_edits.len(),
-                original.len(),
-                updated.len()
-            )
+            format!("(dryRun)\n{diff}")
         } else {
-            format!(
-                "Applied {} edit(s); {} -> {} bytes",
-                parsed_edits.len(),
-                original.len(),
-                updated.len()
-            )
+            diff
         };
         Ok(text_tool_result(summary))
     }
@@ -1509,4 +1520,141 @@ fn normalize_lexical_abs(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+const MAX_DIFF_BYTES: usize = 64 * 1024;
+
+fn truncate_utf8(mut s: String, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx.saturating_add(ch.len_utf8());
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    s.truncate(end);
+    s.push_str(suffix);
+    s
+}
+
+fn format_unified_diff(
+    path_label: &str,
+    original: &str,
+    updated: &str,
+    max_bytes: usize,
+) -> String {
+    if original == updated {
+        return "(no changes)".to_owned();
+    }
+    let old_lines: Vec<&str> = original.lines().collect();
+    let new_lines: Vec<&str> = updated.lines().collect();
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && old_lines.get(prefix) == new_lines.get(prefix) {
+        prefix = prefix.saturating_add(1);
+    }
+    let max_suffix = min_len.saturating_sub(prefix);
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && old_lines.get(old_lines.len().saturating_sub(suffix + 1))
+            == new_lines.get(new_lines.len().saturating_sub(suffix + 1))
+    {
+        suffix = suffix.saturating_add(1);
+    }
+    let old_mid_end = old_lines.len().saturating_sub(suffix);
+    let new_mid_end = new_lines.len().saturating_sub(suffix);
+    if prefix == old_mid_end && prefix == new_mid_end {
+        return format!("--- a/{path_label}\n+++ b/{path_label}\n(trailing newline changed)");
+    }
+
+    let ctx = 3usize;
+    let old_start = prefix.saturating_sub(ctx);
+    let old_end = old_mid_end.saturating_add(ctx).min(old_lines.len());
+    let new_start = prefix.saturating_sub(ctx);
+    let new_end = new_mid_end.saturating_add(ctx).min(new_lines.len());
+    let old_count = old_end.saturating_sub(old_start);
+    let new_count = new_end.saturating_sub(new_start);
+
+    let mut out = format!(
+        "--- a/{path_label}\n+++ b/{path_label}\n@@ -{},{} +{},{} @@\n",
+        if old_count == 0 {
+            old_start
+        } else {
+            old_start.saturating_add(1)
+        },
+        old_count,
+        if new_count == 0 {
+            new_start
+        } else {
+            new_start.saturating_add(1)
+        },
+        new_count
+    );
+    for line in old_lines.get(old_start..prefix).unwrap_or(&[]) {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in old_lines.get(prefix..old_mid_end).unwrap_or(&[]) {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in new_lines.get(prefix..new_mid_end).unwrap_or(&[]) {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in old_lines.get(old_mid_end..old_end).unwrap_or(&[]) {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    truncate_utf8(out, max_bytes, "\n... (diff truncated)")
+}
+
+fn format_system_time_utc(res: std::io::Result<cap_std::time::SystemTime>) -> String {
+    let Ok(ts) = res else {
+        return "unknown".to_owned();
+    };
+    let Ok(dur) = ts.into_std().duration_since(std::time::UNIX_EPOCH) else {
+        return "unknown".to_owned();
+    };
+    let total_secs = dur.as_secs();
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let z = days.saturating_add(719_468);
+    let era = if z >= 0 { z } else { z.saturating_sub(146_096) } / 146_097;
+    let doe = z.saturating_sub(era.saturating_mul(146_097)) as u64;
+    let yoe = doe
+        .saturating_sub(doe / 1_460)
+        .saturating_add(doe / 36_524)
+        .saturating_sub(doe / 146_096)
+        / 365;
+    let y = (yoe as i64).saturating_add(era.saturating_mul(400));
+    let doy = doe.saturating_sub(
+        365u64
+            .saturating_mul(yoe)
+            .saturating_add(yoe / 4)
+            .saturating_sub(yoe / 100),
+    );
+    let mp = (5u64.saturating_mul(doy).saturating_add(2)) / 153;
+    let day = doy
+        .saturating_sub((153u64.saturating_mul(mp).saturating_add(2)) / 5)
+        .saturating_add(1);
+    let month = if mp < 10 {
+        mp.saturating_add(3)
+    } else {
+        mp.saturating_sub(9)
+    };
+    let year = if month <= 2 { y.saturating_add(1) } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
