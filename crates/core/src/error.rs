@@ -18,6 +18,9 @@ pub enum CoreError {
     #[error("approval rejected for request `{request_id}`: {reason}")]
     ApprovalRejected { request_id: String, reason: String },
 
+    #[error("approval authentication failed: {reason}")]
+    ApprovalAuthenticationFailed { reason: String },
+
     #[error("policy source error: {message}")]
     PolicySource { message: String },
 }

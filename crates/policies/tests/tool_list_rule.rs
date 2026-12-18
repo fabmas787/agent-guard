@@ -2,7 +2,7 @@ use agent_guard_core::{
     ActorContext, FixedClock, PolicyContext, PolicyRule, ReasonCode, RequestId, RuleVerdict,
     ToolRequest,
 };
-use agent_guard_policies::ToolListRule;
+use agent_guard_policies::{ToolListRule, ToolPatternMatcher};
 use serde_json::json;
 
 fn req_with_tool(tool_name: &str, namespace: Option<&str>) -> ToolRequest {
@@ -109,6 +109,36 @@ fn tool_list_evasion_namespace_prefix_zero_width_and_whitespace()
     // `ns::tool` packed inside `tool_name` with `namespace = None` (MCP style) must still match denylist.
     let packed_ns = rule.evaluate(&req_with_tool("safe::rm", None), &ctx, &clock)?;
     assert!(matches!(packed_ns, RuleVerdict::Deny { .. }));
+
+    // `namespace = Some("safe")` combined with `tool_name = "sub::rm"` must still match denylist,
+    // require_approval, and `ToolPatternMatcher` via the `::` suffix.
+    let combined_ns_deny = rule.evaluate(&req_with_tool("sub::rm", Some("safe")), &ctx, &clock)?;
+    assert!(matches!(combined_ns_deny, RuleVerdict::Deny { .. }));
+
+    let approval_rule = ToolListRule::new(
+        "tool-list-approval",
+        &["safe::*".to_owned()],
+        &[],
+        &["migrate".to_owned()],
+        true,
+    )?;
+    let combined_ns_approval =
+        approval_rule.evaluate(&req_with_tool("sub::migrate", Some("safe")), &ctx, &clock)?;
+    assert!(matches!(
+        combined_ns_approval,
+        RuleVerdict::RequireApproval { .. }
+    ));
+
+    // Allowlist must NOT match bare suffix when `namespace` is present.
+    let strict_allow =
+        ToolListRule::new("tool-list-allow", &["read_file".to_owned()], &[], &[], true)?;
+    let should_abstain =
+        strict_allow.evaluate(&req_with_tool("sub::read_file", Some("safe")), &ctx, &clock)?;
+    assert!(matches!(should_abstain, RuleVerdict::Abstain));
+
+    let matcher = ToolPatternMatcher::from_patterns(&["rm".to_owned()])?;
+    assert!(matcher.matches_request(&req_with_tool("sub::rm", Some("safe"))));
+    assert!(!matcher.matches_request(&req_with_tool("sub::ls", Some("safe"))));
 
     Ok(())
 }

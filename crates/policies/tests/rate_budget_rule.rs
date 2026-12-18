@@ -159,3 +159,96 @@ fn rate_budget_bounds_tracked_buckets_and_evicts_expired_windows()
     ));
     Ok(())
 }
+
+fn make_tool_req(actor: &str, namespace: Option<&str>, tool: &str) -> ToolRequest {
+    let mut req = ToolRequest::new(
+        RequestId::new("req-budget-scope"),
+        tool,
+        json!({}),
+        ActorContext::new(actor),
+    );
+    if let Some(ns) = namespace {
+        req = req.with_namespace(ns);
+    }
+    req
+}
+
+#[test]
+fn rate_budget_canonicalizes_tool_case_and_avoids_actor_tool_delimiter_collision()
+-> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::new(1_000);
+    let ctx = PolicyContext::new("prod");
+
+    // PerTool: `read_file`, `Read_File`, and `READ_FILE` share a single bucket.
+    let mut per_tool_cfg = RateBudgetConfig::new("per-tool", 1_000);
+    per_tool_cfg.scope = BudgetScope::PerTool;
+    per_tool_cfg.max_calls_per_window = Some(2);
+    let per_tool = RateBudgetRule::from_config(per_tool_cfg)?;
+
+    assert!(matches!(
+        per_tool.evaluate(&make_tool_req("a", None, "read_file"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+    assert!(matches!(
+        per_tool.evaluate(&make_tool_req("b", None, "Read_File"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+    assert!(matches!(
+        per_tool.evaluate(&make_tool_req("c", None, "READ_FILE"), &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    // Namespace prefix is preserved and canonicalized as lowercase.
+    assert!(matches!(
+        per_tool.evaluate(&make_tool_req("a", Some("FS"), "Read_File"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+    assert!(matches!(
+        per_tool.evaluate(&make_tool_req("b", Some("fs"), "read_file"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+    assert!(matches!(
+        per_tool.evaluate(&make_tool_req("c", Some("Fs"), "READ_FILE"), &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    // PerActorAndTool: tool casing shares a bucket, while `actor = "a:tool:b"` cannot collide
+    // with `actor = "a"` + `tool = "b:tool:..."`.
+    let mut per_actor_tool_cfg = RateBudgetConfig::new("per-actor-tool", 1_000);
+    per_actor_tool_cfg.scope = BudgetScope::PerActorAndTool;
+    per_actor_tool_cfg.max_calls_per_window = Some(2);
+    let per_actor_tool = RateBudgetRule::from_config(per_actor_tool_cfg)?;
+
+    assert!(matches!(
+        per_actor_tool.evaluate(&make_tool_req("alice", None, "read_file"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+    assert!(matches!(
+        per_actor_tool.evaluate(&make_tool_req("alice", None, "Read_File"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+    assert!(matches!(
+        per_actor_tool.evaluate(&make_tool_req("alice", None, "READ_FILE"), &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    // Exhaust `(actor="a:tool:b", tool="c")` and verify `(actor="a", tool="b:tool:c")` is unaffected.
+    assert!(matches!(
+        per_actor_tool.evaluate(&make_tool_req("a:tool:b", None, "c"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+    assert!(matches!(
+        per_actor_tool.evaluate(&make_tool_req("a:tool:b", None, "C"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+    assert!(matches!(
+        per_actor_tool.evaluate(&make_tool_req("a:tool:b", None, "c"), &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+    assert!(matches!(
+        per_actor_tool.evaluate(&make_tool_req("a", None, "b:tool:c"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+
+    Ok(())
+}

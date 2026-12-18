@@ -1,10 +1,10 @@
 use std::sync::Mutex;
 
 use agent_guard_core::{
-    ActorContext, ApprovalChallenge, ApprovalOutcome, ApprovalProvider, ApprovalReceipt, Clock,
-    CoreError, DecisionKind, EvaluationStrategy, ExecutionPermit, FixedClock, GuardedExecutor,
-    PolicyContext, PolicyEngine, PolicyRule, PolicySource, ReasonCode, RequestId, RuleVerdict,
-    ToolRequest,
+    ActorContext, ApprovalChallenge, ApprovalOutcome, ApprovalProvider, ApprovalReceipt,
+    ApprovalSigner, Clock, CoreError, DecisionKind, EvaluationStrategy, ExecutionPermit,
+    FixedClock, GuardedExecutor, PolicyContext, PolicyEngine, PolicyRule, PolicySource, ReasonCode,
+    RequestId, RuleVerdict, ToolRequest, approval_channel,
 };
 use serde_json::json;
 
@@ -124,6 +124,7 @@ impl GuardedExecutor for MockExecutor {
 struct MockApprovalProvider {
     outcome: ApprovalOutcome,
     approver: &'static str,
+    signer: ApprovalSigner,
 }
 
 impl ApprovalProvider for MockApprovalProvider {
@@ -132,15 +133,16 @@ impl ApprovalProvider for MockApprovalProvider {
         challenge: &ApprovalChallenge,
         clock: &dyn Clock,
     ) -> Result<ApprovalReceipt, CoreError> {
-        Ok(ApprovalReceipt {
-            request_id: challenge.request_id().clone(),
-            canonical_digest: challenge.canonical_digest().to_owned(),
-            approver: self.approver.to_owned(),
-            outcome: self.outcome.clone(),
-            decided_at_ns: clock.now_ns(),
-        })
+        self.signer.sign(
+            challenge,
+            self.approver,
+            self.outcome.clone(),
+            clock.now_ns(),
+        )
     }
 }
+
+const TEST_APPROVAL_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 
 struct StaticPolicySource;
 
@@ -404,15 +406,60 @@ fn fail_closed_on_malformed_requests() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
+fn fail_closed_on_request_id_control_characters() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::new(7_500);
+    let engine = PolicyEngine::with_default_strategy(vec![Box::new(StaticRule {
+        id: "allow-all",
+        verdict: RuleVerdict::Allow { reason: None },
+    })]);
+    let ctx = sample_context();
+
+    for bad_id in [
+        "req-\x1b[31mevil",
+        "\x1b",
+        "req-\nid",
+        "req-\rid",
+        "req-\0id",
+    ] {
+        let req = ToolRequest::new(
+            RequestId::new(bad_id),
+            "fs_read",
+            json!({"path": "/workspace/README.md"}),
+            ActorContext::new("agent"),
+        );
+        let validation_err = req
+            .validate()
+            .err()
+            .ok_or("expected control char RequestId validation error")?;
+        assert_eq!(
+            validation_err,
+            CoreError::InvalidRequest {
+                reason: "request id must not contain control characters".to_owned(),
+            }
+        );
+
+        let outcome = engine.evaluate(&req, &ctx, &clock)?;
+        assert!(outcome.decision.is_denied());
+        assert_eq!(outcome.decision.reason_code, ReasonCode::MalformedRequest);
+        assert!(outcome.permit.is_none());
+        assert!(outcome.approval_challenge.is_none());
+    }
+
+    Ok(())
+}
+
+#[test]
 fn require_approval_withholds_permit_until_valid_receipt() -> Result<(), Box<dyn std::error::Error>>
 {
     let clock = FixedClock::new(10_000);
+    let (signer, verifier) = approval_channel(TEST_APPROVAL_SECRET)?;
     let engine = PolicyEngine::with_default_strategy(vec![Box::new(StaticRule {
         id: "require-human",
         verdict: RuleVerdict::RequireApproval {
             reason: "destructive tool".to_owned(),
         },
-    })]);
+    })])
+    .with_approval_verifier(verifier);
 
     let req = sample_request();
     let ctx = sample_context();
@@ -426,18 +473,27 @@ fn require_approval_withholds_permit_until_valid_receipt() -> Result<(), Box<dyn
         .ok_or("expected ApprovalChallenge")?;
     assert_eq!(challenge.canonical_digest(), outcome.trace.canonical_digest);
 
-    // Tampered receipt digest must fail (consumes challenge by value).
-    let tampered_receipt = ApprovalReceipt {
-        request_id: req.id.clone(),
-        canonical_digest: "0000tampered".to_owned(),
-        approver: "alice".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: clock.now_ns(),
-    };
-    let err = engine.issue_approved_permit(&req, &ctx, challenge, &tampered_receipt, &clock);
-    assert!(matches!(err, Err(CoreError::ApprovalDigestMismatch { .. })));
+    // Deserialized unsigned/forged receipt with matching digests must fail authentication.
+    let forged_json = serde_json::json!({
+        "challenge_id": challenge.challenge_id(),
+        "request_id": req.id.as_str(),
+        "canonical_digest": challenge.canonical_digest(),
+        "ruleset_digest": challenge.ruleset_digest(),
+        "approver": "alice",
+        "outcome": { "status": "approved" },
+        "issued_at_ns": challenge.issued_at_ns(),
+        "decided_at_ns": clock.now_ns(),
+        "signature_hex": "00".repeat(32)
+    });
+    let forged_receipt: ApprovalReceipt = serde_json::from_value(forged_json)?;
+    let err = engine.issue_approved_permit(&req, &ctx, &challenge, &forged_receipt, &clock);
+    assert!(matches!(
+        err,
+        Err(CoreError::ApprovalAuthenticationFailed { .. })
+    ));
 
-    // Rejected receipt must fail.
+    // Challenge was NOT consumed by the unauthenticated attempt; a valid signed receipt
+    // for the same challenge still succeeds after a rejected attempt? No: let's test rejection on a fresh challenge.
     let challenge_rej = engine
         .evaluate(&req, &ctx, &clock)?
         .approval_challenge
@@ -447,13 +503,14 @@ fn require_approval_withholds_permit_until_valid_receipt() -> Result<(), Box<dyn
             reason: "operator declined".to_owned(),
         },
         approver: "alice",
+        signer: signer.clone(),
     };
     let rejected_receipt = reject_provider.request_approval(&challenge_rej, &clock)?;
     let err_rej =
-        engine.issue_approved_permit(&req, &ctx, challenge_rej, &rejected_receipt, &clock);
+        engine.issue_approved_permit(&req, &ctx, &challenge_rej, &rejected_receipt, &clock);
     assert!(matches!(err_rej, Err(CoreError::ApprovalRejected { .. })));
 
-    // Valid receipt issues ExecutionPermit + ApprovedByHuman trace.
+    // Valid receipt issues ExecutionPermit + ApprovedByHuman trace with cryptographic evidence.
     let challenge_ok = engine
         .evaluate(&req, &ctx, &clock)?
         .approval_challenge
@@ -462,10 +519,11 @@ fn require_approval_withholds_permit_until_valid_receipt() -> Result<(), Box<dyn
     let approve_provider = MockApprovalProvider {
         outcome: ApprovalOutcome::Approved,
         approver: "alice",
+        signer,
     };
     let valid_receipt = approve_provider.request_approval(&challenge_ok, &clock)?;
     let (permit, approval_trace) =
-        engine.issue_approved_permit(&req, &ctx, challenge_ok, &valid_receipt, &clock)?;
+        engine.issue_approved_permit(&req, &ctx, &challenge_ok, &valid_receipt, &clock)?;
 
     assert_eq!(permit.approved_by(), Some("alice"));
     assert_eq!(approval_trace.decision.kind, DecisionKind::Allow);
@@ -473,7 +531,17 @@ fn require_approval_withholds_permit_until_valid_receipt() -> Result<(), Box<dyn
         approval_trace.decision.reason_code,
         ReasonCode::ApprovedByHuman
     );
+    assert!(approval_trace.approval_evidence.is_some());
     assert!(approval_trace.verify_digest()?);
+    engine.verify_approval_trace(&approval_trace)?;
+
+    // Replaying the same valid receipt & challenge must fail (one-use).
+    let replay_err =
+        engine.issue_approved_permit(&req, &ctx, &challenge_ok, &valid_receipt, &clock);
+    assert!(matches!(
+        replay_err,
+        Err(CoreError::ApprovalRejected { .. })
+    ));
 
     let exec_out = MockExecutor.execute(permit, &req)?;
     assert!(exec_out.contains("approved_by=Some(\"alice\")"));
@@ -481,17 +549,28 @@ fn require_approval_withholds_permit_until_valid_receipt() -> Result<(), Box<dyn
 }
 
 #[test]
-fn issue_approved_permit_rejects_cross_engine_and_invalid_receipts()
+fn issue_approved_permit_rejects_cross_engine_forged_and_invalid_receipts()
 -> Result<(), Box<dyn std::error::Error>> {
     let clock = FixedClock::new(20_000);
+    let (signer_a, verifier_a) = approval_channel(TEST_APPROVAL_SECRET)?;
+    let (_signer_b, verifier_b) = approval_channel(b"fedcba9876543210fedcba9876543210")?;
+
     let engine_a = PolicyEngine::with_default_strategy(vec![Box::new(StaticRule {
         id: "require-a",
         verdict: RuleVerdict::RequireApproval {
             reason: "needs approval".to_owned(),
         },
-    })]);
+    })])
+    .with_approval_verifier(verifier_a.clone());
     let engine_b = PolicyEngine::with_default_strategy(vec![Box::new(StaticRule {
         id: "require-b",
+        verdict: RuleVerdict::RequireApproval {
+            reason: "needs approval".to_owned(),
+        },
+    })])
+    .with_approval_verifier(verifier_b);
+    let engine_no_verifier = PolicyEngine::with_default_strategy(vec![Box::new(StaticRule {
+        id: "require-no-verifier",
         verdict: RuleVerdict::RequireApproval {
             reason: "needs approval".to_owned(),
         },
@@ -505,51 +584,122 @@ fn issue_approved_permit_rejects_cross_engine_and_invalid_receipts()
         .evaluate(&req, &ctx, &clock)?
         .approval_challenge
         .ok_or("expected ApprovalChallenge")?;
-    let receipt_a = ApprovalReceipt {
-        request_id: req.id.clone(),
-        canonical_digest: challenge_a.canonical_digest().to_owned(),
-        approver: "alice".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: clock.now_ns(),
-    };
-    let cross_err = engine_b.issue_approved_permit(&req, &ctx, challenge_a, &receipt_a, &clock);
+    let receipt_a = signer_a.sign(
+        &challenge_a,
+        "alice",
+        ApprovalOutcome::Approved,
+        clock.now_ns(),
+    )?;
+    let cross_err = engine_b.issue_approved_permit(&req, &ctx, &challenge_a, &receipt_a, &clock);
     assert!(matches!(
         cross_err,
         Err(CoreError::ApprovalDigestMismatch { .. })
     ));
 
-    // Empty approver must fail.
-    let challenge_empty = engine_a
+    // Engine without verifier rejects even a signed receipt fail-closed.
+    let challenge_nv = engine_no_verifier
         .evaluate(&req, &ctx, &clock)?
         .approval_challenge
         .ok_or("expected ApprovalChallenge")?;
-    let empty_approver = ApprovalReceipt {
-        request_id: req.id.clone(),
-        canonical_digest: challenge_empty.canonical_digest().to_owned(),
-        approver: "   ".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: clock.now_ns(),
-    };
-    let empty_err =
-        engine_a.issue_approved_permit(&req, &ctx, challenge_empty, &empty_approver, &clock);
+    let receipt_nv = signer_a.sign(
+        &challenge_nv,
+        "alice",
+        ApprovalOutcome::Approved,
+        clock.now_ns(),
+    )?;
+    let nv_err =
+        engine_no_verifier.issue_approved_permit(&req, &ctx, &challenge_nv, &receipt_nv, &clock);
+    assert!(matches!(
+        nv_err,
+        Err(CoreError::ApprovalAuthenticationFailed { .. })
+    ));
+
+    // Wrong signing key must fail.
+    let (wrong_signer, _) = approval_channel(b"wrong-key-0123456789abcdef012345")?;
+    let wrong_sig_receipt = wrong_signer.sign(
+        &challenge_a,
+        "alice",
+        ApprovalOutcome::Approved,
+        clock.now_ns(),
+    )?;
+    let wrong_key_err =
+        engine_a.issue_approved_permit(&req, &ctx, &challenge_a, &wrong_sig_receipt, &clock);
+    assert!(matches!(
+        wrong_key_err,
+        Err(CoreError::ApprovalAuthenticationFailed { .. })
+    ));
+
+    // Receipt signed for challenge_1 cannot be used with challenge_2.
+    let challenge_2 = engine_a
+        .evaluate(&req, &ctx, &clock)?
+        .approval_challenge
+        .ok_or("expected ApprovalChallenge")?;
+    let mismatch_err = engine_a.issue_approved_permit(&req, &ctx, &challenge_2, &receipt_a, &clock);
+    assert!(matches!(
+        mismatch_err,
+        Err(CoreError::ApprovalRejected { .. })
+    ));
+
+    // Empty approver and backdated timestamp are rejected at sign time.
+    let empty_err = signer_a.sign(
+        &challenge_a,
+        "   ",
+        ApprovalOutcome::Approved,
+        clock.now_ns(),
+    );
     assert!(matches!(empty_err, Err(CoreError::ApprovalRejected { .. })));
 
-    // Backdated receipt must fail.
-    let challenge_backdated = engine_a
+    let back_err = signer_a.sign(&challenge_a, "alice", ApprovalOutcome::Approved, 19_999);
+    assert!(matches!(back_err, Err(CoreError::ApprovalRejected { .. })));
+
+    Ok(())
+}
+
+#[test]
+fn approval_challenge_cannot_be_double_consumed_under_concurrent_race()
+-> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::new(25_000);
+    let (signer, verifier) = approval_channel(TEST_APPROVAL_SECRET)?;
+    let engine = PolicyEngine::with_default_strategy(vec![Box::new(StaticRule {
+        id: "require-race",
+        verdict: RuleVerdict::RequireApproval {
+            reason: "needs approval".to_owned(),
+        },
+    })])
+    .with_approval_verifier(verifier);
+
+    let req = sample_request();
+    let ctx = sample_context();
+    let challenge = engine
         .evaluate(&req, &ctx, &clock)?
         .approval_challenge
         .ok_or("expected ApprovalChallenge")?;
-    let backdated = ApprovalReceipt {
-        request_id: req.id.clone(),
-        canonical_digest: challenge_backdated.canonical_digest().to_owned(),
-        approver: "alice".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: 19_999,
-    };
-    let back_err =
-        engine_a.issue_approved_permit(&req, &ctx, challenge_backdated, &backdated, &clock);
-    assert!(matches!(back_err, Err(CoreError::ApprovalRejected { .. })));
+    let receipt = signer.sign(
+        &challenge,
+        "alice",
+        ApprovalOutcome::Approved,
+        clock.now_ns(),
+    )?;
 
+    let successes = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                match engine.issue_approved_permit(&req, &ctx, &challenge, &receipt, &clock) {
+                    Ok(_) => {
+                        successes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Err(_) => {
+                        failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+
+    assert_eq!(successes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(failures.load(std::sync::atomic::Ordering::SeqCst), 7);
     Ok(())
 }
 
@@ -657,14 +807,17 @@ impl PolicyRule for TimestampRecordingRule {
 fn ruleset_digest_includes_config_fingerprint_even_with_same_rule_id()
 -> Result<(), Box<dyn std::error::Error>> {
     let clock = FixedClock::new(30_000);
+    let (signer, verifier) = approval_channel(TEST_APPROVAL_SECRET)?;
     let engine_v1 = PolicyEngine::with_default_strategy(vec![Box::new(FingerprintedRule {
         id: "shared-id",
         fingerprint: b"v1".to_vec(),
-    })]);
+    })])
+    .with_approval_verifier(verifier.clone());
     let engine_v2 = PolicyEngine::with_default_strategy(vec![Box::new(FingerprintedRule {
         id: "shared-id",
         fingerprint: b"v2".to_vec(),
-    })]);
+    })])
+    .with_approval_verifier(verifier);
 
     assert_ne!(engine_v1.ruleset_digest(), engine_v2.ruleset_digest());
 
@@ -674,14 +827,13 @@ fn ruleset_digest_includes_config_fingerprint_even_with_same_rule_id()
         .evaluate(&req, &ctx, &clock)?
         .approval_challenge
         .ok_or("expected ApprovalChallenge")?;
-    let receipt = ApprovalReceipt {
-        request_id: req.id.clone(),
-        canonical_digest: challenge.canonical_digest().to_owned(),
-        approver: "alice".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: clock.now_ns(),
-    };
-    let err = engine_v2.issue_approved_permit(&req, &ctx, challenge, &receipt, &clock);
+    let receipt = signer.sign(
+        &challenge,
+        "alice",
+        ApprovalOutcome::Approved,
+        clock.now_ns(),
+    )?;
+    let err = engine_v2.issue_approved_permit(&req, &ctx, &challenge, &receipt, &clock);
     assert!(matches!(err, Err(CoreError::ApprovalDigestMismatch { .. })));
     Ok(())
 }

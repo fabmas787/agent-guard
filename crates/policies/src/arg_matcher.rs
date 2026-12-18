@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use agent_guard_core::{
     Clock, CoreError, PolicyContext, PolicyRule, ReasonCode, RuleVerdict, ToolRequest,
 };
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde_json::Value;
 
 use crate::error::PolicyError;
@@ -11,8 +11,26 @@ use crate::tool_list::{ToolPatternMatcher, push_fp_bytes, push_fp_strs};
 
 const DEFAULT_MAX_JSON_DEPTH: usize = 32;
 const DEFAULT_MAX_VALUE_BYTES: usize = 65_536;
-const WRAPPER_COMMANDS: [&str; 9] = [
-    "env", "sudo", "nohup", "command", "exec", "nice", "time", "timeout", "xargs",
+const MAX_SHELL_NESTING_DEPTH: usize = 4;
+const WRAPPER_COMMANDS: [&str; 21] = [
+    "env", "sudo", "nohup", "command", "exec", "nice", "time", "timeout", "xargs", "busybox",
+    "setsid", "stdbuf", "ionice", "chrt", "taskset", "doas", "su", "runuser", "watch", "strace",
+    "ltrace",
+];
+const SHELL_INTERPRETERS: [&str; 13] = [
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "ash",
+    "fish",
+    "csh",
+    "tcsh",
+    "eval",
+    "cmd",
+    "pwsh",
+    "powershell",
 ];
 
 /// Configuration builder for `ArgMatcherRule`.
@@ -47,6 +65,11 @@ impl ArgMatcherConfig {
 }
 
 /// Deterministic argument inspector using linear regexes (`regex` NFA) and `shlex` tokenization.
+///
+/// Supports POSIX/Bourne-style shells (`sh`, `bash`, `dash`, `zsh`, `ksh`, `ash`, `fish`, `csh`,
+/// `tcsh`, `eval`) and Windows shells (`cmd`, `pwsh`, `powershell`) within `MAX_SHELL_NESTING_DEPTH`.
+/// Unanalyzable interpreter modes (such as `sh -s`, PowerShell `-EncodedCommand`, or inline
+/// scripting flags like `python -c` / `node -e`) fail closed.
 #[derive(Debug)]
 pub struct ArgMatcherRule {
     id: String,
@@ -54,7 +77,8 @@ pub struct ArgMatcherRule {
     target_fields: BTreeSet<String>,
     inspect_shell_fields: BTreeSet<String>,
     denied_commands: BTreeSet<String>,
-    deny_regexes: Vec<Regex>,
+    deny_regex_set: RegexSet,
+    deny_regex_patterns: Vec<String>,
     block_shell_metacharacters: bool,
     max_json_depth: usize,
     max_value_bytes: usize,
@@ -85,14 +109,21 @@ impl ArgMatcherRule {
 
         let tool_matcher = ToolPatternMatcher::from_patterns(&cfg.tool_patterns)?;
 
-        let mut deny_regexes = Vec::with_capacity(cfg.deny_regex_patterns.len());
-        for pattern in &cfg.deny_regex_patterns {
-            let compiled = Regex::new(pattern).map_err(|e| PolicyError::InvalidPattern {
-                pattern: pattern.clone(),
-                message: e.to_string(),
-            })?;
-            deny_regexes.push(compiled);
-        }
+        let deny_regex_set = match RegexSet::new(&cfg.deny_regex_patterns) {
+            Ok(set) => set,
+            Err(set_err) => {
+                for pattern in &cfg.deny_regex_patterns {
+                    Regex::new(pattern).map_err(|e| PolicyError::InvalidPattern {
+                        pattern: pattern.clone(),
+                        message: e.to_string(),
+                    })?;
+                }
+                return Err(PolicyError::InvalidPattern {
+                    pattern: "<regex_set>".to_owned(),
+                    message: set_err.to_string(),
+                });
+            }
+        };
 
         let denied_commands: BTreeSet<String> = cfg
             .denied_commands
@@ -117,7 +148,8 @@ impl ArgMatcherRule {
             target_fields: cfg.target_fields,
             inspect_shell_fields: cfg.inspect_shell_fields,
             denied_commands,
-            deny_regexes,
+            deny_regex_set,
+            deny_regex_patterns: cfg.deny_regex_patterns,
             block_shell_metacharacters: cfg.block_shell_metacharacters,
             max_json_depth: cfg.max_json_depth,
             max_value_bytes: cfg.max_value_bytes,
@@ -177,22 +209,30 @@ impl ArgMatcherRule {
         }
 
         if is_shell_field {
-            self.inspect_shell_command(text)?;
+            self.inspect_shell_command(text, 0)?;
         }
 
         Ok(())
     }
 
     fn check_regexes(&self, text: &str) -> Result<(), String> {
-        for re in &self.deny_regexes {
-            if re.is_match(text) {
-                return Err(format!("argument matched denied pattern `{}`", re.as_str()));
-            }
+        if let Some(first_idx) = self.deny_regex_set.matches(text).iter().next() {
+            let pattern = self
+                .deny_regex_patterns
+                .get(first_idx)
+                .map_or("<unknown>", String::as_str);
+            return Err(format!("argument matched denied pattern `{pattern}`"));
         }
         Ok(())
     }
 
-    fn inspect_shell_command(&self, raw: &str) -> Result<(), String> {
+    fn inspect_shell_command(&self, raw: &str, depth: usize) -> Result<(), String> {
+        if depth > MAX_SHELL_NESTING_DEPTH {
+            return Err(format!(
+                "shell nesting depth {depth} exceeds maximum {MAX_SHELL_NESTING_DEPTH}"
+            ));
+        }
+
         if self.block_shell_metacharacters && contains_shell_metacharacters(raw) {
             return Err("shell argument contains forbidden metacharacters or chaining".to_owned());
         }
@@ -200,18 +240,24 @@ impl ArgMatcherRule {
         let segments: Vec<&str> = if self.block_shell_metacharacters {
             vec![raw]
         } else {
-            raw.split([';', '|', '&', '\n', '\r', '(', ')'])
+            raw.split([';', '|', '&', '\n', '\r', '(', ')', '`'])
                 .filter(|seg| !seg.trim().is_empty())
                 .collect()
         };
 
         for segment in segments {
-            self.inspect_shell_segment(segment)?;
+            self.inspect_shell_segment(segment, depth)?;
         }
         Ok(())
     }
 
-    fn inspect_shell_segment(&self, segment: &str) -> Result<(), String> {
+    fn inspect_shell_segment(&self, segment: &str, depth: usize) -> Result<(), String> {
+        if depth > MAX_SHELL_NESTING_DEPTH {
+            return Err(format!(
+                "shell nesting depth {depth} exceeds maximum {MAX_SHELL_NESTING_DEPTH}"
+            ));
+        }
+
         let Some(tokens) = shlex::split(segment) else {
             return Err("malformed shell quoting in argument (fail-closed)".to_owned());
         };
@@ -229,25 +275,188 @@ impl ArgMatcherRule {
 
         let mut expect_command = true;
         let mut after_wrapper = false;
-        for token in &tokens {
-            if !expect_command && !after_wrapper {
+        let mut current_wrapper: Option<String> = None;
+        let mut idx = 0usize;
+        while let Some(token) = tokens.get(idx) {
+            if !expect_command {
+                if matches!(token.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    if tokens.get(idx.saturating_add(1)).is_none() {
+                        return Err(format!(
+                            "`{token}` flag missing target command (fail-closed)"
+                        ));
+                    }
+                    expect_command = true;
+                    after_wrapper = false;
+                    current_wrapper = None;
+                }
+                idx = idx.saturating_add(1);
                 continue;
             }
-            if expect_command && is_env_assignment(token) {
+
+            if is_env_assignment(token) {
+                idx = idx.saturating_add(1);
                 continue;
             }
+
+            if after_wrapper && token.starts_with('-') {
+                if current_wrapper.as_deref() == Some("env") {
+                    if let Some(script) = token.strip_prefix("--split-string=") {
+                        self.inspect_shell_command(script, depth.saturating_add(1))?;
+                        break;
+                    }
+                    if token == "-S"
+                        || token == "--split-string"
+                        || (!token.starts_with("--") && token.ends_with('S'))
+                    {
+                        let Some(script) = tokens.get(idx.saturating_add(1)) else {
+                            return Err("`env -S` missing command string (fail-closed)".to_owned());
+                        };
+                        self.inspect_shell_command(script, depth.saturating_add(1))?;
+                        break;
+                    }
+                }
+                if matches!(current_wrapper.as_deref(), Some("su" | "runuser")) {
+                    if let Some(script) = token
+                        .strip_prefix("--command=")
+                        .or_else(|| token.strip_prefix("--session-command="))
+                    {
+                        self.inspect_shell_command(script, depth.saturating_add(1))?;
+                        break;
+                    }
+                    if matches!(token.as_str(), "-c" | "--command" | "--session-command") {
+                        let Some(script) = tokens.get(idx.saturating_add(1)) else {
+                            return Err(format!(
+                                "`{}` `{token}` missing command string (fail-closed)",
+                                current_wrapper.as_deref().unwrap_or("su")
+                            ));
+                        };
+                        self.inspect_shell_command(script, depth.saturating_add(1))?;
+                        break;
+                    }
+                }
+                if wrapper_flag_takes_value(current_wrapper.as_deref(), token) {
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                idx = idx.saturating_add(1);
+                continue;
+            }
+
+            if current_wrapper.as_deref() == Some("timeout") && is_timeout_duration(token) {
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if current_wrapper.as_deref() == Some("chrt")
+                && token.chars().all(|c| c.is_ascii_digit())
+            {
+                idx = idx.saturating_add(1);
+                continue;
+            }
+
             let cmd = extract_command_basename(token);
             if self.denied_commands.contains(&cmd) {
                 return Err(format!("denied command `{cmd}` detected in shell argument"));
             }
+            if cmd == "eval" {
+                let remaining = tokens.get(idx.saturating_add(1)..).unwrap_or(&[]);
+                let eval_script = remaining.join(" ");
+                self.inspect_shell_command(&eval_script, depth.saturating_add(1))?;
+                break;
+            }
+            if is_shell_interpreter(&cmd) {
+                let rest = tokens.get(idx.saturating_add(1)..).unwrap_or(&[]);
+                self.inspect_shell_interpreter_args(&cmd, rest, depth)?;
+                break;
+            }
+            if is_scripting_interpreter(&cmd) {
+                let rest = tokens.get(idx.saturating_add(1)..).unwrap_or(&[]);
+                if has_scripting_inline_flag(&cmd, rest) {
+                    return Err(format!(
+                        "inline code execution via interpreter `{cmd}` cannot be statically verified (fail-closed)"
+                    ));
+                }
+            }
             if WRAPPER_COMMANDS.contains(&cmd.as_str()) {
                 after_wrapper = true;
+                current_wrapper = Some(cmd);
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if current_wrapper.as_deref() == Some("su") && !token.starts_with('-') {
+                idx = idx.saturating_add(1);
                 continue;
             }
             if token.starts_with('-') {
+                idx = idx.saturating_add(1);
                 continue;
             }
             expect_command = false;
+            after_wrapper = false;
+            current_wrapper = None;
+            idx = idx.saturating_add(1);
+        }
+
+        Ok(())
+    }
+
+    fn inspect_shell_interpreter_args(
+        &self,
+        interpreter: &str,
+        rest: &[String],
+        depth: usize,
+    ) -> Result<(), String> {
+        let mut pending_command_arg = false;
+        for arg in rest {
+            if pending_command_arg {
+                if arg == "--" {
+                    continue;
+                }
+                self.inspect_shell_command(arg, depth.saturating_add(1))?;
+                pending_command_arg = false;
+                continue;
+            }
+
+            let lower = arg.to_ascii_lowercase();
+            if matches!(interpreter, "pwsh" | "powershell") && is_powershell_encoded_flag(&lower) {
+                return Err(format!(
+                    "encoded PowerShell command flag `{arg}` cannot be statically verified (fail-closed)"
+                ));
+            }
+            if let Some(inline_script) = extract_inline_command_script(&lower, arg) {
+                self.inspect_shell_command(inline_script, depth.saturating_add(1))?;
+                continue;
+            }
+            if !matches!(interpreter, "pwsh" | "powershell" | "cmd") {
+                if let Some(inline_script) = extract_posix_attached_c_script(arg) {
+                    self.inspect_shell_command(inline_script, depth.saturating_add(1))?;
+                    continue;
+                }
+                if is_posix_stdin_flag(arg) {
+                    return Err(format!(
+                        "shell interpreter `{interpreter}` stdin mode `{arg}` cannot be statically verified (fail-closed)"
+                    ));
+                }
+            }
+            if is_shell_command_flag(interpreter, arg) {
+                pending_command_arg = true;
+                continue;
+            }
+            if arg.starts_with('-') || arg.starts_with('+') {
+                continue;
+            }
+
+            let arg_cmd = extract_command_basename(arg);
+            if self.denied_commands.contains(&arg_cmd) {
+                return Err(format!(
+                    "denied command `{arg_cmd}` detected in shell interpreter argument"
+                ));
+            }
+        }
+
+        if pending_command_arg {
+            return Err(format!(
+                "shell interpreter `{interpreter}` command flag missing command argument (fail-closed)"
+            ));
         }
 
         Ok(())
@@ -321,5 +530,140 @@ fn is_env_assignment(token: &str) -> bool {
 
 fn extract_command_basename(token: &str) -> String {
     let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
-    base.to_ascii_lowercase()
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+fn is_shell_interpreter(cmd: &str) -> bool {
+    SHELL_INTERPRETERS.contains(&cmd)
+        || matches!(cmd, "bash5" | "zsh5" | "ksh93" | "mksh" | "pdksh")
+}
+
+fn is_scripting_interpreter(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "python"
+            | "python2"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "php"
+            | "lua"
+    ) || cmd.starts_with("python3.")
+}
+
+fn has_scripting_inline_flag(cmd: &str, rest: &[String]) -> bool {
+    for arg in rest {
+        if arg == "--" {
+            break;
+        }
+        if cmd.starts_with("python") && (arg == "-c" || arg.starts_with("-c")) {
+            return true;
+        }
+        if matches!(cmd, "perl" | "ruby" | "node" | "nodejs" | "lua")
+            && (arg == "-e" || arg == "-E" || arg.starts_with("-e") || arg.starts_with("-E"))
+        {
+            return true;
+        }
+        if matches!(cmd, "node" | "nodejs" | "deno" | "bun")
+            && (arg == "--eval" || arg.starts_with("--eval=") || arg == "-e")
+        {
+            return true;
+        }
+        if cmd == "php" && (arg == "-r" || arg.starts_with("-r")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wrapper_flag_takes_value(wrapper: Option<&str>, flag: &str) -> bool {
+    match wrapper {
+        Some("sudo") => matches!(
+            flag,
+            "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-R" | "-T" | "-U"
+        ),
+        Some("env") => matches!(flag, "-u" | "-C" | "-P" | "--unset" | "--chdir"),
+        Some("timeout") => matches!(flag, "-k" | "-s" | "--kill-after" | "--signal"),
+        Some("nice") => matches!(flag, "-n" | "--adjustment"),
+        Some("stdbuf") => matches!(flag, "-i" | "-o" | "-e"),
+        Some("ionice") => matches!(flag, "-c" | "-n"),
+        Some("chrt") => flag == "-p",
+        Some("taskset") => flag == "-c",
+        Some("runuser") => matches!(flag, "-u" | "-g"),
+        Some("doas") => matches!(flag, "-u" | "-C"),
+        Some("watch") => matches!(flag, "-n" | "-d"),
+        _ => false,
+    }
+}
+
+fn is_timeout_duration(token: &str) -> bool {
+    let trimmed = token.trim_end_matches(['s', 'm', 'h', 'd']);
+    !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+fn is_powershell_encoded_flag(lower: &str) -> bool {
+    matches!(lower, "-e" | "-ec" | "-enc" | "-encodedcommand")
+        || (lower.starts_with("-e") && !"-executionpolicy".starts_with(lower))
+}
+
+fn extract_posix_attached_c_script(token: &str) -> Option<&str> {
+    let flags = token.strip_prefix('-')?;
+    if flags.starts_with('-') {
+        return None;
+    }
+    let c_pos = flags.find('c')?;
+    let prefix = flags.get(..c_pos)?;
+    if !prefix.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let after_c = flags.get(c_pos.saturating_add(1)..)?;
+    if after_c.is_empty() || after_c.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(after_c)
+}
+
+fn is_posix_stdin_flag(token: &str) -> bool {
+    let Some(flags) = token.strip_prefix('-') else {
+        return false;
+    };
+    !flags.is_empty()
+        && !flags.starts_with('-')
+        && flags.chars().all(|c| c.is_ascii_alphabetic())
+        && flags.contains('s')
+        && !flags.contains('c')
+}
+
+fn is_shell_command_flag(interpreter: &str, token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "-c" | "-lc" | "-ec" | "-xc" | "--command" | "-command" | "/c" | "/k"
+    ) {
+        return true;
+    }
+    if matches!(interpreter, "pwsh" | "powershell" | "cmd") {
+        return false;
+    }
+    if let Some(flags) = token.strip_prefix('-') {
+        !flags.is_empty()
+            && !flags.starts_with('-')
+            && flags.chars().all(|c| c.is_ascii_alphabetic())
+            && flags.contains('c')
+    } else {
+        false
+    }
+}
+
+fn extract_inline_command_script<'a>(lower: &str, raw: &'a str) -> Option<&'a str> {
+    if lower.starts_with("--command=") || lower.starts_with("-command=") {
+        raw.split_once('=').map(|(_, script)| script)
+    } else {
+        None
+    }
 }

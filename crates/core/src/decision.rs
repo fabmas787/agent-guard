@@ -20,6 +20,8 @@ pub enum ReasonCode {
     DefaultDenyNoMatchingRule,
     RuleEvaluationError,
     MalformedRequest,
+    RuntimeVerificationBlocked,
+    ApprovalDeniedOrUnavailable,
     Custom(String),
 }
 

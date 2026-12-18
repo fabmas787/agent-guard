@@ -1,8 +1,9 @@
 use agent_guard_core::{
-    ActorContext, ApprovalOutcome, ApprovalReceipt, Clock, ExecutionTrace, FixedClock,
-    PolicyContext, PolicyDecision, PolicyEngine, PolicyRule, ReasonCode, RequestId, RuleVerdict,
-    ToolRequest,
+    ActorContext, ApprovalOutcome, ApprovalReceipt, CanonicalJson, Clock, ExecutionTrace,
+    FixedClock, PolicyContext, PolicyDecision, PolicyEngine, PolicyRule, ReasonCode, RequestId,
+    RuleVerdict, ToolRequest, approval_channel, sha256_canonical_json,
 };
+use sha2::{Digest, Sha256};
 
 struct DeterministicAllowRule;
 
@@ -145,17 +146,88 @@ fn serde_round_trip_preserves_domain_models() -> Result<(), Box<dyn std::error::
     let decoded_decision: PolicyDecision = serde_json::from_str(&decision_json)?;
     assert_eq!(decoded_decision, outcome.decision);
 
-    let receipt = ApprovalReceipt {
-        request_id: RequestId::new("req-serde"),
-        canonical_digest: outcome.trace.canonical_digest,
-        approver: "reviewer".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: 778,
-    };
+    struct RequireApprovalRule;
+    impl PolicyRule for RequireApprovalRule {
+        fn id(&self) -> &str {
+            "req-approval"
+        }
+        fn evaluate(
+            &self,
+            _req: &ToolRequest,
+            _ctx: &PolicyContext,
+            _clock: &dyn Clock,
+        ) -> Result<RuleVerdict, agent_guard_core::CoreError> {
+            Ok(RuleVerdict::RequireApproval {
+                reason: "needs review".to_owned(),
+            })
+        }
+    }
+
+    let (signer, verifier) = approval_channel(b"0123456789abcdef0123456789abcdef")?;
+    let approval_engine = PolicyEngine::with_default_strategy(vec![Box::new(RequireApprovalRule)])
+        .with_approval_verifier(verifier.clone());
+    let challenge = approval_engine
+        .evaluate(&req, &ctx, &clock)?
+        .approval_challenge
+        .ok_or("expected ApprovalChallenge")?;
+    let receipt = signer.sign(&challenge, "reviewer", ApprovalOutcome::Approved, 778)?;
     let receipt_json = serde_json::to_string(&receipt)?;
     let decoded_receipt: ApprovalReceipt = serde_json::from_str(&receipt_json)?;
     assert_eq!(decoded_receipt, receipt);
+    verifier.verify_receipt(&decoded_receipt)?;
     assert_eq!(decoded_decision.reason_code, ReasonCode::AllowedByRule);
 
+    for (code, expected_json) in [
+        (
+            ReasonCode::RuntimeVerificationBlocked,
+            "\"runtime_verification_blocked\"",
+        ),
+        (
+            ReasonCode::ApprovalDeniedOrUnavailable,
+            "\"approval_denied_or_unavailable\"",
+        ),
+    ] {
+        let encoded = serde_json::to_string(&code)?;
+        assert_eq!(encoded, expected_json);
+        let decoded: ReasonCode = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, code);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn verify_digest_rejects_mismatched_schema_version() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::new(888);
+    let engine = PolicyEngine::with_default_strategy(vec![Box::new(DeterministicAllowRule)]);
+    let req = ToolRequest::new(
+        RequestId::new("req-schema"),
+        "tool",
+        serde_json::json!({"k": "v"}),
+        ActorContext::new("agent"),
+    );
+    let ctx = PolicyContext::new("prod");
+    let outcome = engine.evaluate(&req, &ctx, &clock)?;
+    assert!(outcome.trace.verify_digest()?);
+
+    let mut trace = outcome.trace;
+    trace.schema_version = 999;
+    assert!(!trace.verify_digest()?);
+
+    Ok(())
+}
+
+#[test]
+fn sha256_canonical_json_matches_buffered_sha256() -> Result<(), Box<dyn std::error::Error>> {
+    let value: serde_json::Value =
+        serde_json::from_str(r#"{"z": [1, 2, {"b": true, "a": "hello"}], "a": 42}"#)?;
+    let canonical = CanonicalJson::from_value(&value);
+
+    let streamed = sha256_canonical_json(&canonical)?;
+    let buffered_bytes = serde_json::to_vec(&canonical)?;
+    let expected = hex::encode(Sha256::digest(&buffered_bytes));
+
+    assert_eq!(streamed, expected);
+    assert_eq!(streamed.len(), 64);
     Ok(())
 }

@@ -53,6 +53,14 @@ impl RateBudgetConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BucketKey {
+    Global,
+    PerActor(String),
+    PerTool(String),
+    PerActorAndTool { actor: String, tool: String },
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BucketState {
     window_start_ns: i64,
@@ -73,7 +81,7 @@ pub struct RateBudgetRule {
     default_cost_per_call: u64,
     scope: BudgetScope,
     max_tracked_buckets: usize,
-    buckets: Mutex<BTreeMap<String, BucketState>>,
+    buckets: Mutex<BTreeMap<BucketKey, BucketState>>,
     fingerprint: Vec<u8>,
 }
 
@@ -140,14 +148,15 @@ impl RateBudgetRule {
         })
     }
 
-    fn scope_key(&self, req: &ToolRequest) -> String {
+    fn scope_key(&self, req: &ToolRequest) -> BucketKey {
         match self.scope {
-            BudgetScope::Global => "global".to_owned(),
-            BudgetScope::PerActor => format!("actor:{}", req.actor.agent_id),
-            BudgetScope::PerTool => format!("tool:{}", req.tool_name),
-            BudgetScope::PerActorAndTool => {
-                format!("actor:{}:tool:{}", req.actor.agent_id, req.tool_name)
-            }
+            BudgetScope::Global => BucketKey::Global,
+            BudgetScope::PerActor => BucketKey::PerActor(req.actor.agent_id.clone()),
+            BudgetScope::PerTool => BucketKey::PerTool(canonical_tool_key(req)),
+            BudgetScope::PerActorAndTool => BucketKey::PerActorAndTool {
+                actor: req.actor.agent_id.clone(),
+                tool: canonical_tool_key(req),
+            },
         }
     }
 
@@ -297,5 +306,13 @@ impl PolicyRule for RateBudgetRule {
 
     fn config_fingerprint(&self) -> Vec<u8> {
         self.fingerprint.clone()
+    }
+}
+
+fn canonical_tool_key(req: &ToolRequest) -> String {
+    let bare = req.tool_name.to_ascii_lowercase();
+    match &req.namespace {
+        Some(ns) => format!("{}::{}", ns.to_ascii_lowercase(), bare),
+        None => bare,
     }
 }
