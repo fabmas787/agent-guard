@@ -57,3 +57,5 @@ body:
       options:
         - label: I confirmed this is not a security vulnerability or policy bypass
           required: true
+        - label: I included only synthetic examples or hand-reviewed `agent-guard audit export` output (no raw `audit.jsonl`, `audit.db`, or `hmac.key`)
+          required: true
