@@ -1317,6 +1317,42 @@ fn build_proxy_runtime(params: ProxyRuntimeParams<'_>) -> anyhow::Result<ProxyRu
             .with_rule_specs(&path_specs)?
             .with_reserved_paths(&reserved_paths, true)?,
     );
+
+    #[cfg(feature = "sqlite")]
+    if params.sqlite {
+        ReplayEngine::hydrate_engine_from_sqlite(
+            &engine,
+            params.audit,
+            DEFAULT_MAX_AUDIT_RECORD_BYTES,
+        )
+        .with_context(|| {
+            format!(
+                "failed to hydrate policy engine from SQLite audit DB `{}`",
+                params.audit.display()
+            )
+        })?;
+    } else {
+        ReplayEngine::hydrate_engine_from_jsonl(
+            &engine,
+            params.audit,
+            DEFAULT_MAX_AUDIT_RECORD_BYTES,
+        )
+        .with_context(|| {
+            format!(
+                "failed to hydrate policy engine from JSONL audit log `{}`",
+                params.audit.display()
+            )
+        })?;
+    }
+    #[cfg(not(feature = "sqlite"))]
+    ReplayEngine::hydrate_engine_from_jsonl(&engine, params.audit, DEFAULT_MAX_AUDIT_RECORD_BYTES)
+        .with_context(|| {
+            format!(
+                "failed to hydrate policy engine from JSONL audit log `{}`",
+                params.audit.display()
+            )
+        })?;
+
     let pipeline = Arc::new(GuardPipeline::new(
         engine,
         sink,

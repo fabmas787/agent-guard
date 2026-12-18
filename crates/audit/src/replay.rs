@@ -296,6 +296,83 @@ impl ReplayAccumulator {
     }
 }
 
+struct HydrationAccumulator {
+    clock: FixedClock,
+    pending_approvals: BoundedKeySet,
+    recent_allowed: BoundedKeySet,
+    hydrated_traces: usize,
+}
+
+impl HydrationAccumulator {
+    fn new() -> Self {
+        Self {
+            clock: FixedClock::new(0),
+            pending_approvals: BoundedKeySet::new(MAX_TRACKED_KEYS),
+            recent_allowed: BoundedKeySet::new(MAX_TRACKED_KEYS),
+            hydrated_traces: 0,
+        }
+    }
+
+    fn process_record(
+        &mut self,
+        engine: &PolicyEngine,
+        record: &AuditRecord,
+    ) -> Result<(), AuditError> {
+        match record {
+            AuditRecord::Trace(entry) => self.process_entry(engine, entry),
+            AuditRecord::Outcome(_) => Ok(()),
+        }
+    }
+
+    fn process_entry(
+        &mut self,
+        engine: &PolicyEngine,
+        entry: &AuditEntry,
+    ) -> Result<(), AuditError> {
+        let key = (
+            entry.trace.request.id.clone(),
+            entry.trace.canonical_digest.clone(),
+        );
+
+        // Skip synthetic follow-up traces paired with a prior evaluation so stateful
+        // rules like RateBudgetRule are never double-counted (even if historical runs
+        // used ephemeral approval keys).
+        if entry.trace.decision.kind == DecisionKind::Allow
+            && entry.trace.decision.reason_code == ReasonCode::ApprovedByHuman
+            && self.pending_approvals.remove(&key)
+        {
+            self.recent_allowed.insert(key);
+            return Ok(());
+        }
+        if entry.trace.decision.kind == DecisionKind::Deny
+            && entry.trace.decision.reason_code == ReasonCode::ApprovalDeniedOrUnavailable
+            && self.pending_approvals.remove(&key)
+        {
+            return Ok(());
+        }
+        if entry.trace.decision.kind == DecisionKind::Deny
+            && entry.trace.decision.reason_code == ReasonCode::RuntimeVerificationBlocked
+            && self.recent_allowed.remove(&key)
+        {
+            return Ok(());
+        }
+
+        self.clock.set_ns(entry.trace.timestamp_ns);
+        let _ = engine.evaluate(&entry.trace.request, &entry.trace.context, &self.clock)?;
+        self.hydrated_traces = self.hydrated_traces.saturating_add(1);
+        match entry.trace.decision.kind {
+            DecisionKind::RequireApproval => {
+                self.pending_approvals.insert(key);
+            }
+            DecisionKind::Allow => {
+                self.recent_allowed.insert(key);
+            }
+            DecisionKind::Deny => {}
+        }
+        Ok(())
+    }
+}
+
 fn reject_if_redacted_export_header(file: &mut File) -> Result<(), AuditError> {
     let mut header = [0u8; 2048];
     let n = file.read(&mut header).map_err(|e| AuditError::Io {
@@ -418,6 +495,57 @@ impl ReplayEngine {
             cp.verify_against_chain(count, &head_hash)?;
         }
         Ok(acc.into_report())
+    }
+
+    /// Replays verified primary traces from an existing JSONL audit log into `engine`
+    /// so stateful rules (such as `RateBudgetRule`) resume with durable state across restarts.
+    pub fn hydrate_engine_from_jsonl(
+        engine: &PolicyEngine,
+        path: impl AsRef<Path>,
+        max_record_bytes: usize,
+    ) -> Result<usize, AuditError> {
+        let path_ref = path.as_ref();
+        if !path_ref.exists() {
+            return Ok(0);
+        }
+        let meta = std::fs::metadata(path_ref).map_err(|e| AuditError::Io {
+            message: format!("failed to stat `{}`: {e}", path_ref.display()),
+        })?;
+        if meta.len() == 0 {
+            return Ok(0);
+        }
+        let mut file = File::open(path_ref).map_err(|e| AuditError::Io {
+            message: format!("failed to open `{}`: {e}", path_ref.display()),
+        })?;
+        reject_if_redacted_export_header(&mut file)?;
+        let mut acc = HydrationAccumulator::new();
+        scan_and_verify_stream_with_limit(
+            BufReader::new(file),
+            0,
+            GENESIS_HASH.to_owned(),
+            max_record_bytes,
+            |record| acc.process_record(engine, record),
+        )?;
+        Ok(acc.hydrated_traces)
+    }
+
+    /// Replays verified primary traces from an existing SQLite audit DB into `engine`
+    /// so stateful rules (such as `RateBudgetRule`) resume with durable state across restarts.
+    #[cfg(feature = "sqlite")]
+    pub fn hydrate_engine_from_sqlite(
+        engine: &PolicyEngine,
+        path: impl AsRef<Path>,
+        max_record_bytes: usize,
+    ) -> Result<usize, AuditError> {
+        let path_ref = path.as_ref();
+        if !path_ref.exists() {
+            return Ok(0);
+        }
+        let mut acc = HydrationAccumulator::new();
+        crate::sqlite::scan_and_verify_sqlite_with_limit(path_ref, max_record_bytes, |record| {
+            acc.process_record(engine, record)
+        })?;
+        Ok(acc.hydrated_traces)
     }
 }
 
