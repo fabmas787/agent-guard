@@ -2264,3 +2264,362 @@ allowed_roots = ["{}"]
 
     Ok(())
 }
+
+#[cfg(unix)]
+fn send_signal(pid: u32, flag: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let status = StdCommand::new("/bin/kill")
+        .arg(flag)
+        .arg(pid.to_string())
+        .status()?;
+    assert!(status.success(), "/bin/kill {flag} {pid} failed");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn wait_for_socket_and_token(
+    sock_path: &std::path::Path,
+    tok_path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..60 {
+        if sock_path.exists() && tok_path.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err("timed out waiting for approval socket and token file".into())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_sigterm_cleans_up_socket_and_token_even_with_slow_child()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let ws = fs::canonicalize(dir.path())?;
+    let policy_path = dir.path().join("policies.toml");
+    let audit_path = dir.path().join("audit.jsonl");
+    fs::write(
+        &policy_path,
+        format!(
+            r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+allowlist = ["read_text_file"]
+
+[[rules]]
+type = "path_traversal"
+id = "paths"
+tool_patterns = ["*"]
+allowed_roots = ["{}"]
+"#,
+            ws.display()
+        ),
+    )?;
+
+    let child_script = dir.path().join("slow_child.sh");
+    fs::write(&child_script, "#!/bin/sh\nsleep 30\n")?;
+    let mut perms = fs::metadata(&child_script)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&child_script, perms)?;
+
+    let pid = std::process::id();
+    let sock_path = PathBuf::from(format!("/tmp/ag-{pid}-term.sock"));
+    let tok_path = PathBuf::from(format!("/tmp/ag-{pid}-term.tok"));
+    let _cleanup = SocketCleanup(vec![sock_path.clone(), tok_path.clone()]);
+    let bin = env!("CARGO_BIN_EXE_agent-guard");
+
+    let mut child1 = TokioCommand::new(bin)
+        .args(["proxy", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_path)
+        .arg("--workspace-root")
+        .arg(&ws)
+        .arg("--approval-socket")
+        .arg(&sock_path)
+        .arg("--approval-token-file")
+        .arg(&tok_path)
+        .arg("--")
+        .arg(&child_script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    wait_for_socket_and_token(&sock_path, &tok_path).await?;
+    // Keep stdin open across SIGTERM to match real MCP clients (e.g. VS Code).
+    let _stdin1 = child1.stdin.take().ok_or("missing child1 stdin")?;
+    let child1_pid = child1.id().ok_or("missing child1 pid")?;
+    send_signal(child1_pid, "-TERM")?;
+
+    let status1 = tokio::time::timeout(Duration::from_secs(3), child1.wait()).await??;
+    drop(_stdin1);
+    assert!(status1.success(), "child1 exited with {status1}");
+    assert!(!sock_path.exists(), "socket file remained after SIGTERM");
+    assert!(!tok_path.exists(), "token file remained after SIGTERM");
+
+    let mut child2 = TokioCommand::new(bin)
+        .args(["proxy", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_path)
+        .arg("--workspace-root")
+        .arg(&ws)
+        .arg("--approval-socket")
+        .arg(&sock_path)
+        .arg("--approval-token-file")
+        .arg(&tok_path)
+        .arg("--")
+        .arg(&child_script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    wait_for_socket_and_token(&sock_path, &tok_path).await?;
+    let _stdin2 = child2.stdin.take().ok_or("missing child2 stdin")?;
+    let child2_pid = child2.id().ok_or("missing child2 pid")?;
+    send_signal(child2_pid, "-TERM")?;
+
+    let status2 = tokio::time::timeout(Duration::from_secs(3), child2.wait()).await??;
+    drop(_stdin2);
+    assert!(status2.success(), "child2 exited with {status2}");
+    assert!(
+        !sock_path.exists(),
+        "socket file remained after 2nd SIGTERM"
+    );
+    assert!(!tok_path.exists(), "token file remained after 2nd SIGTERM");
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_sigint_unblocks_pending_approval_fail_closed_and_cleans_artifacts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let ws = fs::canonicalize(dir.path())?;
+    let policy_path = dir.path().join("policies.toml");
+    let audit_path = dir.path().join("audit.jsonl");
+    let key_path = dir.path().join("hmac.key");
+    let write_target = ws.join("must_not_exist.txt");
+    fs::write(&key_path, b"0123456789abcdef0123456789abcdef")?;
+    fs::write(
+        &policy_path,
+        format!(
+            r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+require_approval = ["write_file"]
+
+[[rules]]
+type = "path_traversal"
+id = "paths"
+tool_patterns = ["*"]
+allowed_roots = ["{}"]
+"#,
+            ws.display()
+        ),
+    )?;
+
+    let child_script = dir.path().join("noop_sigint.sh");
+    fs::write(
+        &child_script,
+        "#!/bin/sh\nwhile IFS= read -r _; do :; done\n",
+    )?;
+    let mut perms = fs::metadata(&child_script)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&child_script, perms)?;
+
+    let pid = std::process::id();
+    let sock_path = PathBuf::from(format!("/tmp/ag-{pid}-int.sock"));
+    let tok_path = PathBuf::from(format!("/tmp/ag-{pid}-int.tok"));
+    let _cleanup = SocketCleanup(vec![sock_path.clone(), tok_path.clone()]);
+    let bin = env!("CARGO_BIN_EXE_agent-guard");
+
+    let mut child = TokioCommand::new(bin)
+        .args(["proxy", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_path)
+        .arg("--workspace-root")
+        .arg(&ws)
+        .arg("--hmac-key-file")
+        .arg(&key_path)
+        .arg("--approval-socket")
+        .arg(&sock_path)
+        .arg("--approval-token-file")
+        .arg(&tok_path)
+        .arg("--approval-timeout-secs")
+        .arg("120")
+        .arg("--")
+        .arg(&child_script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    wait_for_socket_and_token(&sock_path, &tok_path).await?;
+    let mut stdin = child.stdin.take().ok_or("missing child stdin")?;
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "write_file",
+            "arguments": {
+                "path": write_target.to_string_lossy(),
+                "content": "should not be written"
+            }
+        }
+    });
+    stdin
+        .write_all(serde_json::to_string(&req)?.as_bytes())
+        .await?;
+    stdin.write_all(b"\n").await?;
+    stdin.flush().await?;
+
+    let mut saw_pending = false;
+    for _ in 0..40 {
+        let out = StdCommand::new(bin)
+            .args(["approvals", "list", "--socket"])
+            .arg(&sock_path)
+            .arg("--token-file")
+            .arg(&tok_path)
+            .arg("--json")
+            .output()?;
+        if out.status.success() {
+            let list: Vec<Value> = serde_json::from_slice(&out.stdout)?;
+            if !list.is_empty() {
+                saw_pending = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_pending, "expected pending approval before SIGINT");
+    assert!(!write_target.exists());
+
+    let child_pid = child.id().ok_or("missing child pid")?;
+    send_signal(child_pid, "-INT")?;
+
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await??;
+    drop(stdin);
+    assert!(status.success(), "child exited with {status}");
+    assert!(!sock_path.exists(), "socket file remained after SIGINT");
+    assert!(!tok_path.exists(), "token file remained after SIGINT");
+    assert!(!write_target.exists(), "write_file ran despite SIGINT");
+
+    let summary_out = StdCommand::new(bin)
+        .args(["audit", "summary", "--audit"])
+        .arg(&audit_path)
+        .output()?;
+    assert!(
+        summary_out.status.success(),
+        "audit summary failed: {}",
+        String::from_utf8_lossy(&summary_out.stderr)
+    );
+    let summary_text = String::from_utf8_lossy(&summary_out.stdout);
+    assert!(
+        summary_text.contains("legacy_without_outcome=0"),
+        "unexpected audit summary: {summary_text}"
+    );
+
+    let replay_out = StdCommand::new(bin)
+        .args(["replay", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_path)
+        .arg("--hmac-key-file")
+        .arg(&key_path)
+        .arg("--json")
+        .output()?;
+    assert!(
+        replay_out.status.success(),
+        "replay failed: {}",
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+    let replay_json: Value = serde_json::from_slice(&replay_out.stdout)?;
+    assert_eq!(
+        replay_json
+            .get("drifts")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "http"))]
+#[tokio::test]
+async fn proxy_http_sigterm_cleans_up_socket_and_token() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let ws = fs::canonicalize(dir.path())?;
+    let policy_path = dir.path().join("policies.toml");
+    let audit_path = dir.path().join("audit.jsonl");
+    fs::write(
+        &policy_path,
+        format!(
+            r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+allowlist = ["read_text_file"]
+
+[[rules]]
+type = "path_traversal"
+id = "paths"
+tool_patterns = ["*"]
+allowed_roots = ["{}"]
+"#,
+            ws.display()
+        ),
+    )?;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    drop(listener);
+
+    let pid = std::process::id();
+    let sock_path = PathBuf::from(format!("/tmp/ag-{pid}-hterm.sock"));
+    let tok_path = PathBuf::from(format!("/tmp/ag-{pid}-hterm.tok"));
+    let _cleanup = SocketCleanup(vec![sock_path.clone(), tok_path.clone()]);
+    let bin = env!("CARGO_BIN_EXE_agent-guard");
+
+    let mut child = TokioCommand::new(bin)
+        .args(["proxy-http", "--listen"])
+        .arg(addr.to_string())
+        .args(["--upstream", "http://127.0.0.1:1", "--policy"])
+        .arg(&policy_path)
+        .arg("--audit")
+        .arg(&audit_path)
+        .arg("--workspace-root")
+        .arg(&ws)
+        .arg("--approval-socket")
+        .arg(&sock_path)
+        .arg("--approval-token-file")
+        .arg(&tok_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    wait_for_socket_and_token(&sock_path, &tok_path).await?;
+    let child_pid = child.id().ok_or("missing http child pid")?;
+    send_signal(child_pid, "-TERM")?;
+
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await??;
+    assert!(status.success(), "http child exited with {status}");
+    assert!(
+        !sock_path.exists(),
+        "socket file remained after HTTP SIGTERM"
+    );
+    assert!(!tok_path.exists(), "token file remained after HTTP SIGTERM");
+
+    Ok(())
+}

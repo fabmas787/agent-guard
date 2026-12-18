@@ -19,14 +19,17 @@ use agent_guard_proxy::mcp_stdio::ToolsListFilterFn;
 use agent_guard_proxy::{
     ApprovalPreconditionStore, DoctorOptions, ExplainOptions, FsBoundaryMode, GuardPipeline,
     McpProxyConfig, RuntimePathVerifier, SystemClock, TerminalApprovalProvider,
-    format_doctor_report, format_explain_report, run_doctor, run_explain, run_mcp_stdio_proxy,
+    format_doctor_report, format_explain_report, run_doctor, run_explain,
+    run_mcp_stdio_proxy_with_shutdown,
 };
 #[cfg(unix)]
 use agent_guard_proxy::{
     ApprovalSocketClient, LocalSocketApprovalBroker, LocalSocketApprovalProvider,
 };
 #[cfg(feature = "http")]
-use agent_guard_proxy::{HttpProxyConfig, run_http_jsonrpc_proxy, validate_http_listener_security};
+use agent_guard_proxy::{
+    HttpProxyConfig, run_http_jsonrpc_proxy_with_shutdown, validate_http_listener_security,
+};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -544,6 +547,7 @@ async fn main() -> anyhow::Result<()> {
             let Some((child_cmd, child_args)) = command.split_first() else {
                 bail!("missing child MCP server command after `--`");
             };
+            let shutdown = ShutdownSignal::install();
 
             let runtime = build_proxy_runtime(ProxyRuntimeParams {
                 policy: &policy,
@@ -596,7 +600,7 @@ async fn main() -> anyhow::Result<()> {
                 tools_list_filter,
             };
 
-            run_mcp_stdio_proxy(
+            let proxy_res = run_mcp_stdio_proxy_with_shutdown(
                 BufReader::new(stdin()),
                 stdout(),
                 child_cmd,
@@ -604,9 +608,21 @@ async fn main() -> anyhow::Result<()> {
                 runtime.pipeline.clone(),
                 runtime.verifier.clone(),
                 config,
+                shutdown.recv(),
             )
-            .await?;
+            .await;
             drop(runtime);
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            // Exit immediately after dropping runtime so an idle blocking read on
+            // `tokio::io::stdin()` cannot hang runtime shutdown when the client keeps stdin open.
+            match proxy_res {
+                Ok(()) => std::process::exit(0),
+                Err(err) => {
+                    eprintln!("Error: {err:?}");
+                    std::process::exit(1);
+                }
+            }
         }
         #[cfg(feature = "http")]
         Commands::ProxyHttp(args) => {
@@ -641,6 +657,7 @@ async fn main() -> anyhow::Result<()> {
                 #[cfg(feature = "sqlite")]
                 sqlite,
             } = *args;
+            let shutdown = ShutdownSignal::install();
             let runtime = build_proxy_runtime(ProxyRuntimeParams {
                 policy: &policy,
                 audit: &audit,
@@ -689,11 +706,21 @@ async fn main() -> anyhow::Result<()> {
             let listener = tokio::net::TcpListener::bind(&listen)
                 .await
                 .with_context(|| format!("failed to bind HTTP proxy on `{listen}`"))?;
-            run_http_jsonrpc_proxy(
+            #[cfg(unix)]
+            let broker_for_shutdown = runtime.approval_broker.clone();
+            let shutdown_fut = async move {
+                shutdown.recv().await;
+                #[cfg(unix)]
+                if let Some(broker) = broker_for_shutdown {
+                    broker.shutdown();
+                }
+            };
+            run_http_jsonrpc_proxy_with_shutdown(
                 listener,
                 runtime.pipeline.clone(),
                 runtime.verifier.clone(),
                 config,
+                shutdown_fut,
             )
             .await?;
             drop(runtime);
@@ -970,6 +997,83 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+struct ShutdownSignal {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignal {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigterm = match signal(SignalKind::terminate()) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    tracing::warn!("failed to install SIGTERM handler: {err}");
+                    None
+                }
+            };
+            let sigint = match signal(SignalKind::interrupt()) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    tracing::warn!("failed to install SIGINT handler: {err}");
+                    None
+                }
+            };
+            Self { sigterm, sigint }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv(self) {
+        #[cfg(unix)]
+        {
+            let Self { sigterm, sigint } = self;
+            match (sigterm, sigint) {
+                (Some(mut term), Some(mut intr)) => {
+                    tokio::select! {
+                        _ = term.recv() => {
+                            tracing::info!(signal = "SIGTERM", "received shutdown signal");
+                        }
+                        _ = intr.recv() => {
+                            tracing::info!(signal = "SIGINT", "received shutdown signal");
+                        }
+                    }
+                }
+                (Some(mut term), None) => {
+                    let _ = term.recv().await;
+                    tracing::info!(signal = "SIGTERM", "received shutdown signal");
+                }
+                (None, Some(mut intr)) => {
+                    let _ = intr.recv().await;
+                    tracing::info!(signal = "SIGINT", "received shutdown signal");
+                }
+                (None, None) => {
+                    if let Err(err) = tokio::signal::ctrl_c().await {
+                        tracing::warn!("failed waiting for ctrl_c shutdown signal: {err}");
+                    } else {
+                        tracing::info!(signal = "ctrl_c", "received shutdown signal");
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                tracing::warn!("failed waiting for ctrl_c shutdown signal: {err}");
+            } else {
+                tracing::info!(signal = "ctrl_c", "received shutdown signal");
+            }
+        }
+    }
 }
 
 fn default_approval_token_path(socket: &Path) -> PathBuf {

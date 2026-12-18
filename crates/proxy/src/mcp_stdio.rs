@@ -40,6 +40,9 @@ const MAX_CONCURRENT_REQUESTS: usize = 64;
 const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_MAX_PENDING_REQUESTS: usize = 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 256;
+const SIGNAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const CHILD_EXIT_GRACE: Duration = Duration::from_millis(250);
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Filter predicate for `tools/list` responses.
 pub type ToolsListFilterFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -239,7 +242,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 /// through `GuardPipeline` + `ForwardingExecutor` (`ExecutionPermit` + runtime path
 /// verification) or `GuardedFsExecutor` in Strict FS mode.
 pub async fn run_mcp_stdio_proxy<R, W>(
-    mut client_in: R,
+    client_in: R,
     client_out: W,
     child_cmd: &str,
     child_args: &[String],
@@ -251,6 +254,37 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    run_mcp_stdio_proxy_with_shutdown(
+        client_in,
+        client_out,
+        child_cmd,
+        child_args,
+        pipeline,
+        verifier,
+        config,
+        std::future::pending(),
+    )
+    .await
+}
+
+/// Runs the MCP STDIO proxy until client EOF, child termination, or `shutdown` completes.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_mcp_stdio_proxy_with_shutdown<R, W, F>(
+    mut client_in: R,
+    client_out: W,
+    child_cmd: &str,
+    child_args: &[String],
+    pipeline: Arc<GuardPipeline>,
+    verifier: Arc<RuntimePathVerifier>,
+    config: McpProxyConfig,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
     let session_id = config
         .session_id
         .clone()
@@ -328,7 +362,7 @@ where
     let filter_tools_list = config.filter_tools_list;
     let tools_list_filter = config.tools_list_filter.clone();
 
-    let stdout_task = tokio::spawn(async move {
+    let mut stdout_task = tokio::spawn(async move {
         let mut reader = BufReader::new(child_stdout);
         let exit_reason = loop {
             match read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
@@ -444,12 +478,23 @@ where
     let mut join_set: JoinSet<()> = JoinSet::new();
     let mut req_seq: u64 = 0;
     let mut stdout_exited = false;
+    let mut signal_shutdown = false;
     let mut kill_child = false;
 
     loop {
         while join_set.try_join_next().is_some() {}
 
         let line_opt = tokio::select! {
+            () = &mut shutdown => {
+                debug!("shutdown signal received; exiting MCP stdio proxy cleanly");
+                signal_shutdown = true;
+                kill_child = true;
+                #[cfg(unix)]
+                if let Some(broker) = &config.approval_broker {
+                    broker.shutdown();
+                }
+                break;
+            }
             exit_res = &mut stdout_exit_rx => {
                 stdout_exited = true;
                 if let Ok(ChildStdoutExit::TooLong) = exit_res {
@@ -683,7 +728,19 @@ where
         }
     }
 
-    if stdout_exited {
+    if signal_shutdown {
+        let drained = tokio::time::timeout(SIGNAL_DRAIN_TIMEOUT, async {
+            while join_set.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            join_set.shutdown().await;
+        }
+    } else if stdout_exited {
+        #[cfg(unix)]
+        if let Some(broker) = &config.approval_broker {
+            broker.shutdown();
+        }
         join_set.shutdown().await;
     } else {
         while join_set.join_next().await.is_some() {}
@@ -691,7 +748,18 @@ where
 
     drop(tx);
     let _ = writer_task.await;
-    let _ = stdout_task.await;
+    if kill_child {
+        if tokio::time::timeout(CHILD_EXIT_GRACE, &mut stdout_task)
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            stdout_task.abort();
+            let _ = stdout_task.await;
+        }
+    } else {
+        let _ = stdout_task.await;
+    }
 
     if !stdout_exited && let Ok(ChildStdoutExit::TooLong) = stdout_exit_rx.try_recv() {
         let resp = oversized_child_error();
@@ -715,15 +783,21 @@ where
 
     for (id_key, entry) in remaining_pending {
         entry.timeout_handle.abort();
-        let outcome_kind = if stdout_exited {
-            ExecutionOutcomeKind::ChildLost
+        let (outcome_kind, reason) = if stdout_exited {
+            (
+                ExecutionOutcomeKind::ChildLost,
+                "upstream MCP server connection lost",
+            )
+        } else if signal_shutdown {
+            (
+                ExecutionOutcomeKind::Cancelled,
+                "proxy received shutdown signal before upstream response",
+            )
         } else {
-            ExecutionOutcomeKind::Unknown
-        };
-        let reason = if stdout_exited {
-            "upstream MCP server connection lost"
-        } else {
-            "client stream closed before upstream response"
+            (
+                ExecutionOutcomeKind::Unknown,
+                "client stream closed before upstream response",
+            )
         };
         let record = ExecutionOutcomeRecord::new(
             pipeline.now_ns(),
@@ -747,7 +821,7 @@ where
     if kill_child {
         let _ = child.kill().await;
     }
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(CHILD_WAIT_TIMEOUT, child.wait()).await;
     Ok(())
 }
 

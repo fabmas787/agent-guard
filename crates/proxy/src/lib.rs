@@ -37,8 +37,8 @@ pub use fs_executor::{FailClosedPathExecutor, FsBoundaryMode, GuardedFsExecutor}
 #[cfg(feature = "http")]
 pub use http_rpc::{
     HttpProxyConfig, build_http_proxy_router, run_http_jsonrpc_proxy,
-    validate_http_listener_security,
+    run_http_jsonrpc_proxy_with_shutdown, validate_http_listener_security,
 };
-pub use mcp_stdio::{McpProxyConfig, run_mcp_stdio_proxy};
+pub use mcp_stdio::{McpProxyConfig, run_mcp_stdio_proxy, run_mcp_stdio_proxy_with_shutdown};
 pub use path_verify::RuntimePathVerifier;
 pub use pipeline::{GuardPipeline, PipelineOutcome};

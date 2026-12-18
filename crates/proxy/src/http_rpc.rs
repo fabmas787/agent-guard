@@ -224,10 +224,33 @@ pub async fn run_http_jsonrpc_proxy(
     verifier: Arc<RuntimePathVerifier>,
     config: HttpProxyConfig,
 ) -> anyhow::Result<()> {
+    run_http_jsonrpc_proxy_with_shutdown(
+        listener,
+        pipeline,
+        verifier,
+        config,
+        std::future::pending(),
+    )
+    .await
+}
+
+/// Runs the HTTP JSON-RPC 2.0 proxy until `shutdown` completes.
+pub async fn run_http_jsonrpc_proxy_with_shutdown<F>(
+    listener: TcpListener,
+    pipeline: Arc<GuardPipeline>,
+    verifier: Arc<RuntimePathVerifier>,
+    config: HttpProxyConfig,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let local_addr = listener.local_addr()?;
     validate_http_listener_security(local_addr, &config)?;
     let router = build_http_proxy_router(pipeline, verifier, config)?;
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await?;
     Ok(())
 }
 

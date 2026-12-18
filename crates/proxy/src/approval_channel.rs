@@ -508,6 +508,18 @@ mod unix_channel {
             &self.token_path
         }
 
+        /// Signals the broker to stop accepting new connections and immediately
+        /// rejects all pending approval requests fail-closed. File cleanup remains
+        /// inode-verified inside `Drop`.
+        pub fn shutdown(&self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let (lock, cvar) = &*self.state;
+            if let Ok(mut guard) = lock.lock() {
+                guard.closed = true;
+                cvar.notify_all();
+            }
+        }
+
         /// Cancels a pending approval by `request_id`, returning `true` if one was waiting.
         pub fn cancel_by_request_id(&self, request_id: &RequestId) -> bool {
             let (lock, cvar) = &*self.state;
@@ -624,12 +636,7 @@ mod unix_channel {
 
     impl Drop for LocalSocketApprovalBroker {
         fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::SeqCst);
-            let (lock, cvar) = &*self.state;
-            if let Ok(mut guard) = lock.lock() {
-                guard.closed = true;
-                cvar.notify_all();
-            }
+            self.shutdown();
             if let Some(handle) = self.accept_thread.take() {
                 let _ = handle.join();
             }
