@@ -166,5 +166,43 @@ max_decode_passes = 6
     );
     assert_eq!(with_path_rules.runtime_max_decode_passes(), 6);
 
+    let reserved_and_inspect = LocalTomlPolicySource::from_toml_str(
+        r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+allowlist = ["read_file"]
+require_approval = ["edit_file"]
+
+[[rules]]
+type = "path_traversal"
+id = "paths"
+tool_patterns = ["read_file", "edit_file"]
+allowed_roots = ["/workspace"]
+reserved_paths = ["/workspace/secrets"]
+reserved_patterns = ["**/*.pem"]
+protect_control_files = true
+case_insensitive_reserved = false
+"#,
+    )?;
+
+    let specs = reserved_and_inspect.runtime_path_specs();
+    let spec = specs.first().ok_or("expected one path spec")?;
+    assert_eq!(spec.reserved_paths, vec!["/workspace/secrets".to_owned()]);
+    assert_eq!(spec.reserved_patterns, vec!["**/*.pem".to_owned()]);
+    assert!(spec.protect_control_files);
+    assert!(!spec.case_insensitive_reserved);
+
+    let inspection = reserved_and_inspect.inspect();
+    assert_eq!(inspection.total_rules, 2);
+    assert_eq!(inspection.tool_lists.len(), 1);
+    assert_eq!(inspection.path_rules.len(), 1);
+    let path_insp = inspection
+        .path_rules
+        .first()
+        .ok_or("expected one path inspection")?;
+    assert!(path_insp.protect_control_files);
+    assert!(!path_insp.case_insensitive_reserved);
+
     Ok(())
 }

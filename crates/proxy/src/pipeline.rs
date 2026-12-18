@@ -2,8 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use agent_guard_audit::AuditSink;
 use agent_guard_core::{
-    ApprovalProvider, Clock, DecisionKind, ExecutionTrace, GuardedExecutor, PolicyContext,
-    PolicyDecision, PolicyEngine, ReasonCode, TRACE_SCHEMA_VERSION, ToolRequest,
+    ApprovalProvider, Clock, CoreError, DecisionKind, ExecutionOutcomeRecord, ExecutionTrace,
+    GuardedExecutor, PolicyContext, PolicyDecision, PolicyEngine, ReasonCode, TRACE_SCHEMA_VERSION,
+    ToolRequest,
 };
 
 /// Result of running a `ToolRequest` through `GuardPipeline`.
@@ -30,6 +31,18 @@ pub enum PipelineOutcome<T = ()> {
     },
 }
 
+impl<T> PipelineOutcome<T> {
+    #[must_use]
+    pub fn trace(&self) -> &ExecutionTrace {
+        match self {
+            Self::Executed { trace, .. }
+            | Self::Denied { trace, .. }
+            | Self::ApprovalRequired { trace, .. }
+            | Self::RuntimeBlocked { trace, .. } => trace,
+        }
+    }
+}
+
 /// Orchestrates policy evaluation, audit logging, optional approval, and guarded execution.
 pub struct GuardPipeline {
     engine: PolicyEngine,
@@ -54,6 +67,22 @@ impl GuardPipeline {
             approval_provider,
             eval_lock: Mutex::new(()),
         }
+    }
+
+    /// Returns the current timestamp in nanoseconds from the injected clock.
+    #[must_use]
+    pub fn now_ns(&self) -> i64 {
+        self.clock.now_ns()
+    }
+
+    /// Appends a post-evaluation `ExecutionOutcomeRecord` to the audit sink under `eval_lock`.
+    pub fn record_outcome(&self, outcome: &ExecutionOutcomeRecord) -> anyhow::Result<()> {
+        let _eval_guard = self
+            .eval_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("guard pipeline evaluation lock poisoned"))?;
+        self.audit_sink.append_outcome(outcome)?;
+        Ok(())
     }
 
     /// Evaluates `req` under `ctx`, records the audit trace, and executes via `executor`
@@ -160,7 +189,28 @@ impl GuardPipeline {
                     });
                 };
 
-                let receipt = provider.request_approval(&challenge, self.clock.as_ref())?;
+                let receipt = match provider.request_approval(&challenge, self.clock.as_ref()) {
+                    Ok(receipt) => receipt,
+                    Err(
+                        CoreError::ApprovalRejected { reason, .. }
+                        | CoreError::ApprovalAuthenticationFailed { reason },
+                    ) => {
+                        let closure_trace = self.append_closure_trace(
+                            req,
+                            ctx,
+                            outcome.trace.canonical_digest,
+                            ReasonCode::ApprovalDeniedOrUnavailable,
+                            reason.clone(),
+                            outcome.decision.deciding_rule_id.clone(),
+                        )?;
+                        return Ok(PipelineOutcome::ApprovalRequired {
+                            decision: outcome.decision,
+                            trace: closure_trace,
+                            reason,
+                        });
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 let approval_res = {
                     let _eval_guard = self
                         .eval_lock
@@ -169,7 +219,7 @@ impl GuardPipeline {
                     match self.engine.issue_approved_permit(
                         req,
                         ctx,
-                        challenge,
+                        &challenge,
                         &receipt,
                         self.clock.as_ref(),
                     ) {
@@ -249,6 +299,7 @@ impl GuardPipeline {
             },
             rule_hits: Vec::new(),
             canonical_digest,
+            approval_evidence: None,
         }
     }
 

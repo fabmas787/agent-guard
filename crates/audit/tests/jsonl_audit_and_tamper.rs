@@ -200,3 +200,56 @@ fn jsonl_open_creates_parent_directories_and_sets_0600_mode()
 
     Ok(())
 }
+
+#[test]
+fn jsonl_checkpoint_detects_rewritten_chain_and_truncation_and_bounds_record_size()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let log_path = dir.path().join("cp_audit.jsonl");
+    let cp_path = dir.path().join("cp_audit.checkpoint.json");
+    let hmac_key = b"0123456789abcdef0123456789abcdef";
+    let engine = build_engine()?;
+
+    {
+        let sink = JsonlAuditSink::open(&log_path, false)?.with_checkpoint(&cp_path, hmac_key)?;
+        sink.append(&eval_trace(&engine, "r0", "fs_read", 1_000)?)?;
+        sink.append(&eval_trace(&engine, "r1", "fs_read", 2_000)?)?;
+        sink.flush()?;
+    }
+
+    assert_eq!(
+        JsonlAuditSink::verify_file_with_checkpoint(&log_path, &cp_path, hmac_key, 65_536)?,
+        2
+    );
+
+    // 1. Clean truncation (valid prefix of 1 entry instead of 2) must fail against checkpoint.
+    let truncated_path = dir.path().join("truncated.jsonl");
+    let original = fs::read_to_string(&log_path)?;
+    let first_line = original.lines().next().ok_or("missing line 0")?;
+    fs::write(&truncated_path, format!("{first_line}\n"))?;
+    assert!(matches!(
+        JsonlAuditSink::verify_file_with_checkpoint(&truncated_path, &cp_path, hmac_key, 65_536),
+        Err(AuditError::ChainIntegrity { .. })
+    ));
+
+    // 2. Rewritten valid SHA-256 chain with different content must fail against checkpoint.
+    let rewritten_path = dir.path().join("rewritten.jsonl");
+    {
+        let sink2 = JsonlAuditSink::open(&rewritten_path, false)?;
+        sink2.append(&eval_trace(&engine, "evil-0", "fs_read", 1_000)?)?;
+        sink2.append(&eval_trace(&engine, "evil-1", "fs_read", 2_000)?)?;
+        sink2.flush()?;
+    }
+    assert!(matches!(
+        JsonlAuditSink::verify_file_with_checkpoint(&rewritten_path, &cp_path, hmac_key, 65_536),
+        Err(AuditError::ChainIntegrity { .. })
+    ));
+
+    // 3. Oversized JSONL record is rejected before unbounded allocation.
+    assert!(matches!(
+        JsonlAuditSink::verify_file_with_limit(&log_path, 64),
+        Err(AuditError::RecordTooLarge { .. })
+    ));
+
+    Ok(())
+}

@@ -24,4 +24,11 @@ pub enum AuditError {
         expected: String,
         actual: String,
     },
+
+    #[error("audit record exceeds maximum size ({size_bytes} > {max_bytes} bytes)")]
+    RecordTooLarge {
+        sequence: Option<u64>,
+        size_bytes: usize,
+        max_bytes: usize,
+    },
 }

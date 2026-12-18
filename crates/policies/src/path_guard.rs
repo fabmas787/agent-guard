@@ -3,19 +3,49 @@ use std::collections::BTreeSet;
 use agent_guard_core::{
     Clock, CoreError, PolicyContext, PolicyRule, ReasonCode, RuleVerdict, ToolRequest,
 };
+use globset::GlobSet;
 use serde_json::Value;
 
 use crate::error::PolicyError;
-use crate::tool_list::{ToolPatternMatcher, push_fp_bytes, push_fp_strs};
+use crate::tool_list::{ToolPatternMatcher, build_globset, push_fp_bytes, push_fp_strs};
 
 pub const DEFAULT_MAX_DECODE_PASSES: usize = 4;
 const DEFAULT_MAX_JSON_DEPTH: usize = 32;
 
-pub const DEFAULT_PATH_FIELDS: [&str; 17] = [
+/// Default glob patterns for agent-guard control, policy, audit, and approval files.
+pub const DEFAULT_CONTROL_FILE_PATTERNS: &[&str] = &[
+    ".agent-guard",
+    ".agent-guard/**",
+    "**/policies.toml",
+    "**/*.policy.toml",
+    "**/audit.jsonl",
+    "**/*.audit.jsonl",
+    "**/audit.db",
+    "**/audit.db-wal",
+    "**/audit.db-shm",
+    "**/audit.db-journal",
+    "**/*.sqlite",
+    "**/*.sqlite-wal",
+    "**/*.sqlite-shm",
+    "**/*.sqlite-journal",
+    "**/*.sqlite3",
+    "**/*.sqlite3-wal",
+    "**/*.sqlite3-shm",
+    "**/*.sqlite3-journal",
+    "**/*.checkpoint",
+    "**/*.checkpoint.tmp",
+    "**/*.hmac",
+    "**/hmac.key",
+    "**/approval.sock",
+    "**/approval.sock.token",
+];
+
+pub const DEFAULT_PATH_FIELDS: [&str; 18] = [
     "path",
     "file",
     "file_path",
     "filepath",
+    "filePath",
     "target",
     "dir",
     "directory",
@@ -38,8 +68,14 @@ pub struct PathTraversalConfig {
     pub tool_patterns: Vec<String>,
     pub allowed_roots: Vec<String>,
     pub path_fields: BTreeSet<String>,
+    pub allowed_non_path_fields: BTreeSet<String>,
+    pub deny_unknown_fields: bool,
     pub max_decode_passes: usize,
     pub max_json_depth: usize,
+    pub reserved_paths: Vec<String>,
+    pub reserved_patterns: Vec<String>,
+    pub protect_control_files: bool,
+    pub case_insensitive_reserved: bool,
 }
 
 impl PathTraversalConfig {
@@ -53,24 +89,36 @@ impl PathTraversalConfig {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
+            allowed_non_path_fields: BTreeSet::new(),
+            deny_unknown_fields: false,
             max_decode_passes: DEFAULT_MAX_DECODE_PASSES,
             max_json_depth: DEFAULT_MAX_JSON_DEPTH,
+            reserved_paths: Vec::new(),
+            reserved_patterns: Vec::new(),
+            protect_control_files: false,
+            case_insensitive_reserved: true,
         }
     }
 }
 
 /// Pure lexical path traversal & root-jail guard (zero filesystem I/O).
 ///
-/// Runtime anti-TOCTOU and symlink-escape verification is performed later by
-/// `GuardedExecutor` in `crates/proxy`.
+/// Pre-forward runtime symlink/root verification is performed in `crates/proxy`
+/// (`RuntimePathVerifier`), and enforceable handle-relative access is provided by
+/// `GuardedFsExecutor` (or an external OS sandbox).
 #[derive(Debug)]
 pub struct PathTraversalGuardRule {
     id: String,
     tool_matcher: ToolPatternMatcher,
     normalized_roots: Vec<Vec<String>>,
     path_fields: BTreeSet<String>,
+    allowed_non_path_fields: BTreeSet<String>,
+    deny_unknown_fields: bool,
     max_decode_passes: usize,
     max_json_depth: usize,
+    normalized_reserved_paths: Vec<Vec<String>>,
+    reserved_globset: Option<GlobSet>,
+    case_insensitive_reserved: bool,
     fingerprint: Vec<u8>,
 }
 
@@ -134,21 +182,70 @@ impl PathTraversalGuardRule {
             cfg.path_fields
         };
 
+        let mut normalized_reserved_paths = Vec::with_capacity(cfg.reserved_paths.len());
+        for reserved in &cfg.reserved_paths {
+            if !reserved.starts_with('/') {
+                return Err(PolicyError::InvalidRuleParameter {
+                    parameter: "reserved_paths".to_owned(),
+                    message: "reserved path must be an absolute path".to_owned(),
+                });
+            }
+            check_raw_chars(reserved).map_err(|msg| PolicyError::InvalidRuleParameter {
+                parameter: "reserved_paths".to_owned(),
+                message: msg,
+            })?;
+            let comps = normalize_abs_components(reserved).map_err(|msg| {
+                PolicyError::InvalidRuleParameter {
+                    parameter: "reserved_paths".to_owned(),
+                    message: msg,
+                }
+            })?;
+            normalized_reserved_paths.push(comps);
+        }
+
+        let mut all_reserved_patterns = cfg.reserved_patterns.clone();
+        if cfg.protect_control_files {
+            all_reserved_patterns.extend(
+                DEFAULT_CONTROL_FILE_PATTERNS
+                    .iter()
+                    .map(|pattern| (*pattern).to_owned()),
+            );
+        }
+        let reserved_globset = if all_reserved_patterns.is_empty() {
+            None
+        } else {
+            Some(build_globset(
+                &all_reserved_patterns,
+                cfg.case_insensitive_reserved,
+            )?)
+        };
+
         let mut fingerprint = Vec::new();
         push_fp_bytes(&mut fingerprint, b"path_traversal");
         push_fp_strs(&mut fingerprint, &cfg.tool_patterns);
         push_fp_strs(&mut fingerprint, &cfg.allowed_roots);
         push_fp_strs(&mut fingerprint, &path_fields);
+        push_fp_strs(&mut fingerprint, &cfg.allowed_non_path_fields);
+        fingerprint.push(u8::from(cfg.deny_unknown_fields));
         fingerprint.extend_from_slice(&(cfg.max_decode_passes as u64).to_le_bytes());
         fingerprint.extend_from_slice(&(cfg.max_json_depth as u64).to_le_bytes());
+        push_fp_strs(&mut fingerprint, &cfg.reserved_paths);
+        push_fp_strs(&mut fingerprint, &cfg.reserved_patterns);
+        fingerprint.push(u8::from(cfg.protect_control_files));
+        fingerprint.push(u8::from(cfg.case_insensitive_reserved));
 
         Ok(Self {
             id: cfg.id,
             tool_matcher,
             normalized_roots,
             path_fields,
+            allowed_non_path_fields: cfg.allowed_non_path_fields,
+            deny_unknown_fields: cfg.deny_unknown_fields,
             max_decode_passes: cfg.max_decode_passes,
             max_json_depth: cfg.max_json_depth,
+            normalized_reserved_paths,
+            reserved_globset,
+            case_insensitive_reserved: cfg.case_insensitive_reserved,
             fingerprint,
         })
     }
@@ -183,6 +280,14 @@ impl PathTraversalGuardRule {
             }
             Value::Object(map) => {
                 for (k, v) in map {
+                    if self.deny_unknown_fields
+                        && !self.path_fields.contains(k.as_str())
+                        && !self.allowed_non_path_fields.contains(k.as_str())
+                    {
+                        return Err(format!(
+                            "unconfigured argument field `{k}` rejected by strict path schema (fail-closed)"
+                        ));
+                    }
                     self.inspect_value(v, Some(k.as_str()), ctx, depth.saturating_add(1))?;
                 }
                 Ok(())
@@ -224,7 +329,47 @@ impl PathTraversalGuardRule {
             ));
         }
 
+        if self.is_reserved_path(&resolved_components) {
+            return Err("path targets a reserved or protected control path".to_owned());
+        }
+
         Ok(())
+    }
+
+    fn is_reserved_path(&self, components: &[String]) -> bool {
+        let matches_reserved_prefix = self.normalized_reserved_paths.iter().any(|reserved| {
+            reserved.len() <= components.len()
+                && reserved.iter().zip(components.iter()).all(|(r, c)| {
+                    if self.case_insensitive_reserved {
+                        r.eq_ignore_ascii_case(c)
+                    } else {
+                        r == c
+                    }
+                })
+        });
+        if matches_reserved_prefix {
+            return true;
+        }
+
+        let Some(globset) = &self.reserved_globset else {
+            return false;
+        };
+
+        let full_path = format_components(components);
+        if globset.is_match(&full_path) {
+            return true;
+        }
+
+        for idx in 0..components.len() {
+            if let Some(suffix) = components.get(idx..) {
+                let rel = suffix.join("/");
+                if globset.is_match(&rel) {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     fn resolve_relative_base(&self, ctx: &PolicyContext) -> Result<Vec<String>, String> {

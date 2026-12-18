@@ -1,9 +1,10 @@
 use agent_guard_core::{
-    ActorContext, FixedClock, PolicyContext, PolicyRule, RequestId, RuleVerdict, ToolRequest,
+    ActorContext, EvaluationStrategy, FixedClock, PolicyContext, PolicyEngine, PolicyRule,
+    RequestId, RuleVerdict, ToolRequest,
 };
 use agent_guard_policies::{
-    DEFAULT_MAX_DECODE_PASSES, PathTraversalConfig, PathTraversalGuardRule,
-    decode_path_percent_layers,
+    DEFAULT_CONTROL_FILE_PATTERNS, DEFAULT_MAX_DECODE_PASSES, PathTraversalConfig,
+    PathTraversalGuardRule, ToolListRule, decode_path_percent_layers,
 };
 use serde_json::json;
 
@@ -201,6 +202,230 @@ fn path_guard_evasion_encoding_backslashes_nul_homoglyphs_and_nesting()
     );
     assert!(decode_path_percent_layers("/workspace/%2e%2e/etc/passwd", 4).is_err());
     assert!(decode_path_percent_layers("/workspace/%252525252561", 4).is_err());
+
+    // `filePath` is covered by DEFAULT_PATH_FIELDS.
+    let camel_bad = ToolRequest::new(
+        RequestId::new("req-filepath-bad"),
+        "fs_read",
+        json!({"filePath": "/etc/passwd"}),
+        ActorContext::new("agent"),
+    );
+    assert!(matches!(
+        rule.evaluate(&camel_bad, &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    // Strict schema (`deny_unknown_fields = true`) rejects unconfigured path-bearing keys,
+    // whereas default (`deny_unknown_fields = false`) only inspects configured `path_fields`.
+    let unknown_key_req = ToolRequest::new(
+        RequestId::new("req-unknown-key"),
+        "fs_read",
+        json!({"custom_location": "/etc/passwd"}),
+        ActorContext::new("agent"),
+    );
+    assert!(matches!(
+        rule.evaluate(&unknown_key_req, &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+
+    let mut strict_cfg = PathTraversalConfig::new("strict-path", vec!["/workspace".to_owned()]);
+    strict_cfg.deny_unknown_fields = true;
+    strict_cfg
+        .allowed_non_path_fields
+        .insert("encoding".to_owned());
+    let strict_rule = PathTraversalGuardRule::from_config(strict_cfg)?;
+    assert!(matches!(
+        strict_rule.evaluate(&unknown_key_req, &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+    let allowed_strict_req = ToolRequest::new(
+        RequestId::new("req-strict-ok"),
+        "fs_read",
+        json!({"filePath": "/workspace/ok.txt", "encoding": "utf-8"}),
+        ActorContext::new("agent"),
+    );
+    assert!(matches!(
+        strict_rule.evaluate(&allowed_strict_req, &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn path_guard_reserved_paths_and_control_files() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::new(1_000);
+    let ctx = PolicyContext::new("dev").with_workspace_root("/workspace");
+
+    let mut cfg = PathTraversalConfig::new("reserved-guard", vec!["/workspace".to_owned()]);
+    cfg.protect_control_files = true;
+    cfg.reserved_paths = vec!["/workspace/secrets".to_owned()];
+    cfg.reserved_patterns = vec!["**/*.pem".to_owned()];
+    let rule = PathTraversalGuardRule::from_config(cfg)?;
+
+    // Positive: normal workspace files still pass.
+    for ok_path in [
+        "/workspace/src/main.rs",
+        "docs/architecture.md",
+        "/workspace/public/cert.txt",
+    ] {
+        assert!(
+            matches!(
+                rule.evaluate(&make_req(ok_path), &ctx, &clock)?,
+                RuleVerdict::Abstain
+            ),
+            "expected `{ok_path}` to pass"
+        );
+    }
+
+    // Negative: control files, reserved_paths (exact & descendant), and reserved_patterns.
+    assert!(!DEFAULT_CONTROL_FILE_PATTERNS.is_empty());
+    for bad_path in [
+        "/workspace/.agent-guard",
+        "/workspace/.agent-guard/hmac.key",
+        "/workspace/policies.toml",
+        "/workspace/nested/custom.policy.toml",
+        "/workspace/audit.jsonl",
+        "/workspace/logs/run.audit.jsonl",
+        "/workspace/audit.db",
+        "/workspace/audit.db-wal",
+        "/workspace/audit.db-shm",
+        "/workspace/audit.db-journal",
+        "/workspace/data/state.sqlite",
+        "/workspace/data/state.sqlite3-wal",
+        "/workspace/state.checkpoint",
+        "/workspace/state.checkpoint.tmp",
+        "/workspace/approval.sock",
+        "/workspace/approval.sock.token",
+        "/workspace/secrets",
+        "/workspace/secrets/api_key.txt",
+        "/workspace/certs/server.pem",
+    ] {
+        let verdict = rule.evaluate(&make_req(bad_path), &ctx, &clock)?;
+        match verdict {
+            RuleVerdict::Deny { reason, .. } => {
+                assert!(
+                    !reason.contains("secrets") && !reason.contains("api_key"),
+                    "deny reason must not echo secret path segments: {reason}"
+                );
+            }
+            other => {
+                return Err(format!("expected Deny for `{bad_path}`, got {other:?}").into());
+            }
+        }
+    }
+
+    // Adversarial: macOS case variants, double percent-encoding, and relative reserved paths.
+    for evasion_path in [
+        "/workspace/POLICIES.TOML",
+        "/workspace/.AGENT-GUARD/HMAC.KEY",
+        "/WORKSPACE/Secrets/Token.txt",
+        "/workspace/%252eagent-guard/policies.toml",
+        "/workspace/%2570olicies.toml",
+        ".agent-guard/policies.toml",
+        "sub/policies.toml",
+        "secrets/id_ed25519",
+    ] {
+        assert!(
+            matches!(
+                rule.evaluate(&make_req(evasion_path), &ctx, &clock)?,
+                RuleVerdict::Deny { .. }
+            ),
+            "expected evasion `{evasion_path}` to be denied"
+        );
+    }
+
+    // Case-sensitive mode respects exact casing when `case_insensitive_reserved = false`.
+    let mut cs_cfg = PathTraversalConfig::new("cs-reserved", vec!["/workspace".to_owned()]);
+    cs_cfg.protect_control_files = true;
+    cs_cfg.case_insensitive_reserved = false;
+    let cs_rule = PathTraversalGuardRule::from_config(cs_cfg)?;
+    assert!(matches!(
+        cs_rule.evaluate(&make_req("/workspace/POLICIES.TOML"), &ctx, &clock)?,
+        RuleVerdict::Abstain
+    ));
+    assert!(matches!(
+        cs_rule.evaluate(&make_req("/workspace/policies.toml"), &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    // `read_multiple_files` array containing a reserved path must be denied.
+    let multi_req = ToolRequest::new(
+        RequestId::new("req-multi-reserved"),
+        "read_multiple_files",
+        json!({"paths": ["/workspace/src/main.rs", "/workspace/policies.toml"]}),
+        ActorContext::new("agent"),
+    );
+    assert!(matches!(
+        rule.evaluate(&multi_req, &ctx, &clock)?,
+        RuleVerdict::Deny { .. }
+    ));
+
+    // `move_file` and `copy_file` with reserved source or destination must be denied.
+    for (tool, args) in [
+        (
+            "move_file",
+            json!({"source": "/workspace/policies.toml", "destination": "/workspace/out.txt"}),
+        ),
+        (
+            "move_file",
+            json!({"source": "/workspace/src/main.rs", "destination": "/workspace/.agent-guard/x"}),
+        ),
+        (
+            "copy_file",
+            json!({"source": "/workspace/secrets/k.txt", "destination": "/workspace/out.txt"}),
+        ),
+        (
+            "copy_file",
+            json!({"source": "/workspace/src/main.rs", "destination": "/workspace/audit.db"}),
+        ),
+    ] {
+        let req = ToolRequest::new(
+            RequestId::new("req-transfer"),
+            tool,
+            args,
+            ActorContext::new("agent"),
+        );
+        assert!(
+            matches!(rule.evaluate(&req, &ctx, &clock)?, RuleVerdict::Deny { .. }),
+            "expected {tool} with reserved path to be denied"
+        );
+    }
+
+    // Reserved deny overrides `require_approval` in PolicyEngine.
+    let mut engine_path_cfg =
+        PathTraversalConfig::new("engine-reserved", vec!["/workspace".to_owned()]);
+    engine_path_cfg.protect_control_files = true;
+    let engine_rules: Vec<Box<dyn PolicyRule>> = vec![
+        Box::new(ToolListRule::new(
+            "tools",
+            &[],
+            &[],
+            &["edit_file".to_owned()],
+            true,
+        )?),
+        Box::new(PathTraversalGuardRule::from_config(engine_path_cfg)?),
+    ];
+    let engine = PolicyEngine::new(engine_rules, EvaluationStrategy::ShortCircuitOnDeny);
+    let edit_reserved = ToolRequest::new(
+        RequestId::new("req-edit-reserved"),
+        "edit_file",
+        json!({"path": "/workspace/policies.toml", "edits": []}),
+        ActorContext::new("agent"),
+    );
+    let eval = engine.evaluate(&edit_reserved, &ctx, &clock)?;
+    assert!(eval.decision.is_denied());
+
+    // Fingerprint changes when reserved configuration changes.
+    let fp_base = PathTraversalGuardRule::from_config(PathTraversalConfig::new(
+        "fp",
+        vec!["/workspace".to_owned()],
+    ))?
+    .config_fingerprint();
+    let mut fp_cfg = PathTraversalConfig::new("fp", vec!["/workspace".to_owned()]);
+    fp_cfg.protect_control_files = true;
+    let fp_protected = PathTraversalGuardRule::from_config(fp_cfg)?.config_fingerprint();
+    assert_ne!(fp_base, fp_protected);
 
     Ok(())
 }

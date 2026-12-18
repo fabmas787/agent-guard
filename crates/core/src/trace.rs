@@ -5,10 +5,14 @@ use sha2::{Digest, Sha256};
 
 use crate::decision::{PolicyDecision, RuleHit};
 use crate::error::CoreError;
-use crate::request::{PolicyContext, ToolRequest};
+use crate::permit::ApprovalEvidence;
+use crate::request::{PolicyContext, RequestId, ToolRequest};
 
 /// Current schema version for `ExecutionTrace` and canonical digest computation.
 pub const TRACE_SCHEMA_VERSION: u32 = 1;
+
+/// Current schema version for `ExecutionOutcomeRecord`.
+pub const OUTCOME_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Serialize)]
 pub enum CanonicalJson<'a> {
@@ -85,6 +89,8 @@ pub struct ExecutionTrace {
     pub decision: PolicyDecision,
     pub rule_hits: Vec<RuleHit>,
     pub canonical_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_evidence: Option<ApprovalEvidence>,
 }
 
 impl ExecutionTrace {
@@ -121,5 +127,89 @@ impl ExecutionTrace {
         }
         let expected = Self::compute_canonical_digest(&self.request, &self.context)?;
         Ok(self.canonical_digest == expected)
+    }
+}
+
+/// Execution path taken for a tool request after policy evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionRoute {
+    LocalGuarded,
+    ForwardedUpstream,
+    NotExecuted,
+}
+
+/// Outcome classification recorded after attempting or skipping execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionOutcomeKind {
+    Succeeded,
+    JsonRpcError,
+    McpToolError,
+    Blocked,
+    Timeout,
+    Cancelled,
+    ChildLost,
+    Unknown,
+}
+
+/// Immutable post-evaluation execution outcome correlated to an `ExecutionTrace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionOutcomeRecord {
+    pub schema_version: u32,
+    pub timestamp_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub request_id: RequestId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_id: Option<String>,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub trace_canonical_digest: String,
+    pub route: ExecutionRoute,
+    pub outcome: ExecutionOutcomeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+impl ExecutionOutcomeRecord {
+    /// Creates a new `ExecutionOutcomeRecord` with [`OUTCOME_SCHEMA_VERSION`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        timestamp_ns: i64,
+        session_id: Option<String>,
+        request_id: RequestId,
+        rpc_id: Option<String>,
+        tool_name: impl Into<String>,
+        namespace: Option<String>,
+        trace_canonical_digest: impl Into<String>,
+        route: ExecutionRoute,
+        outcome: ExecutionOutcomeKind,
+    ) -> Self {
+        Self {
+            schema_version: OUTCOME_SCHEMA_VERSION,
+            timestamp_ns,
+            session_id,
+            request_id,
+            rpc_id,
+            tool_name: tool_name.into(),
+            namespace,
+            trace_canonical_digest: trace_canonical_digest.into(),
+            route,
+            outcome,
+            error_code: None,
+            error_message: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_error(mut self, code: Option<i64>, message: Option<String>) -> Self {
+        self.error_code = code;
+        self.error_message = message;
+        self
     }
 }

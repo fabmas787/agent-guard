@@ -5,8 +5,9 @@ use std::thread;
 
 use agent_guard_audit::{AuditError, AuditSink, ReplayEngine, SqliteAuditSink};
 use agent_guard_core::{
-    ActorContext, ApprovalOutcome, ApprovalReceipt, Clock, DecisionKind, EvaluationStrategy,
+    ActorContext, ApprovalOutcome, ApprovalVerifier, Clock, DecisionKind, EvaluationStrategy,
     FixedClock, PolicyContext, PolicyEngine, PolicyRule, ReasonCode, RequestId, ToolRequest,
+    approval_channel,
 };
 use agent_guard_policies::{BudgetScope, RateBudgetConfig, RateBudgetRule, ToolListRule};
 use rusqlite::Connection;
@@ -366,7 +367,10 @@ fn sqlite_replay_engine_reproduces_stateful_session_and_approvals_and_detects_dr
     let dir = tempdir()?;
     let db_path = dir.path().join("replay.db");
 
-    let build_engine = |max_calls: u64| -> Result<PolicyEngine, Box<dyn std::error::Error>> {
+    let (signer, verifier) = approval_channel(b"0123456789abcdef0123456789abcdef")?;
+    let build_engine = |max_calls: u64,
+                        ver: Option<ApprovalVerifier>|
+     -> Result<PolicyEngine, Box<dyn std::error::Error>> {
         let list = ToolListRule::new(
             "tools",
             &["read_file".to_owned()],
@@ -378,13 +382,17 @@ fn sqlite_replay_engine_reproduces_stateful_session_and_approvals_and_detects_dr
         budget_cfg.max_calls_per_window = Some(max_calls);
         budget_cfg.scope = BudgetScope::PerActor;
         let budget = RateBudgetRule::from_config(budget_cfg)?;
-        Ok(PolicyEngine::new(
+        let mut engine = PolicyEngine::new(
             vec![Box::new(list), Box::new(budget)],
             EvaluationStrategy::ShortCircuitOnDeny,
-        ))
+        );
+        if let Some(v) = ver {
+            engine = engine.with_approval_verifier(v);
+        }
+        Ok(engine)
     };
 
-    let original_engine = build_engine(2)?;
+    let original_engine = build_engine(2, Some(verifier.clone()))?;
     let clock = FixedClock::new(100_000);
     let sink = SqliteAuditSink::open(&db_path, false)?;
     let ctx = PolicyContext::new("prod");
@@ -413,30 +421,79 @@ fn sqlite_replay_engine_reproduces_stateful_session_and_approvals_and_detects_dr
     let challenge = out2
         .approval_challenge
         .ok_or("expected ApprovalChallenge")?;
-    let receipt = ApprovalReceipt {
-        request_id: req2.id.clone(),
-        canonical_digest: out2.trace.canonical_digest.clone(),
-        approver: "operator".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: clock.now_ns(),
-    };
+    let receipt = signer.sign(
+        &challenge,
+        "operator",
+        ApprovalOutcome::Approved,
+        clock.now_ns(),
+    )?;
     let (_permit, approval_trace) =
-        original_engine.issue_approved_permit(&req2, &ctx, challenge, &receipt, &clock)?;
+        original_engine.issue_approved_permit(&req2, &ctx, &challenge, &receipt, &clock)?;
     assert_eq!(
         approval_trace.decision.reason_code,
         ReasonCode::ApprovedByHuman
     );
     sink.append(&approval_trace)?;
 
-    let report = ReplayEngine::replay_sqlite_file(&build_engine(2)?, &db_path)?;
+    let report = ReplayEngine::replay_sqlite_file(&build_engine(2, Some(verifier))?, &db_path)?;
     assert!(report.is_clean(), "expected clean replay: {report:?}");
     assert_eq!(report.total_entries, 3);
     assert_eq!(report.matched, 3);
 
     // Changing policy (max_calls = 1) must detect drift on entry 1 (r2) and entry 2 (approval).
-    let drift_report = ReplayEngine::replay_sqlite_file(&build_engine(1)?, &db_path)?;
+    let drift_report = ReplayEngine::replay_sqlite_file(&build_engine(1, None)?, &db_path)?;
     assert!(!drift_report.is_clean());
     assert_eq!(drift_report.drifts.len(), 2);
+
+    Ok(())
+}
+
+#[test]
+fn sqlite_checkpoint_detects_truncation_and_bounds_record_size()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("cp_audit.db");
+    let cp_path = dir.path().join("cp_audit.checkpoint.json");
+    let hmac_key = b"0123456789abcdef0123456789abcdef";
+    let engine = allow_all_engine()?;
+    let clock = FixedClock::new(10_000);
+
+    {
+        let sink = SqliteAuditSink::open(&db_path, false)?.with_checkpoint(&cp_path, hmac_key)?;
+        for idx in 0..2 {
+            let req = ToolRequest::new(
+                RequestId::new(format!("cp-{idx}")),
+                "read_file",
+                json!({ "path": "/workspace/a.txt" }),
+                ActorContext::new("agent"),
+            );
+            let out = engine.evaluate(&req, &PolicyContext::new("dev"), &clock)?;
+            sink.append(&out.trace)?;
+        }
+        sink.flush()?;
+    }
+
+    assert_eq!(
+        SqliteAuditSink::verify_file_with_checkpoint(&db_path, &cp_path, hmac_key, 65_536)?,
+        2
+    );
+
+    // Oversized SQLite record is rejected before allocating `trace_json`.
+    assert!(matches!(
+        SqliteAuditSink::verify_file_with_limit(&db_path, 64),
+        Err(AuditError::RecordTooLarge { .. })
+    ));
+
+    // Clean truncation (delete last row) must fail against external checkpoint.
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch("DROP TRIGGER audit_entries_no_delete;")?;
+        conn.execute("DELETE FROM audit_entries WHERE sequence = 1", [])?;
+    }
+    assert!(matches!(
+        SqliteAuditSink::verify_file_with_checkpoint(&db_path, &cp_path, hmac_key, 65_536),
+        Err(AuditError::ChainIntegrity { .. })
+    ));
 
     Ok(())
 }

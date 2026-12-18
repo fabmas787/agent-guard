@@ -8,8 +8,8 @@ use agent_guard_audit::{AuditSink, JsonlAuditSink, ReplayEngine};
 use agent_guard_core::{EvaluationStrategy, PolicyEngine};
 use agent_guard_policies::LocalTomlPolicySource;
 use agent_guard_proxy::{
-    GuardPipeline, HttpProxyConfig, RuntimePathVerifier, SystemClock, TerminalApprovalProvider,
-    run_http_jsonrpc_proxy,
+    FsBoundaryMode, GuardPipeline, HttpProxyConfig, RuntimePathVerifier, SystemClock,
+    TerminalApprovalProvider, run_http_jsonrpc_proxy, validate_http_listener_security,
 };
 use axum::Router;
 use axum::extract::State;
@@ -117,6 +117,7 @@ allowed_roots = ["{}"]
     cfg.environment = "test".to_owned();
     cfg.agent_id = "http-agent".to_owned();
     cfg.max_body_bytes = 2048;
+    cfg.fs_boundary = FsBoundaryMode::ExternalSandbox;
 
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_addr = proxy_listener.local_addr()?;
@@ -468,6 +469,7 @@ scope = "per_actor"
 
     let mut cfg = HttpProxyConfig::new(format!("http://{upstream_addr}/rpc"));
     cfg.workspace_root = Some(ws);
+    cfg.fs_boundary = FsBoundaryMode::ExternalSandbox;
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_addr = proxy_listener.local_addr()?;
     let proxy_handle = tokio::spawn(async move {
@@ -708,8 +710,10 @@ allowlist = ["read_file"]
     cfg3.max_body_bytes = 512;
     let proxy3_listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy3_addr = proxy3_listener.local_addr()?;
+    let p3 = Arc::clone(&pipeline);
+    let v3 = Arc::clone(&verifier);
     let proxy3_handle = tokio::spawn(async move {
-        let _ = run_http_jsonrpc_proxy(proxy3_listener, pipeline, verifier, cfg3).await;
+        let _ = run_http_jsonrpc_proxy(proxy3_listener, p3, v3, cfg3).await;
     });
 
     let chunk_resp = client
@@ -719,11 +723,202 @@ allowlist = ["read_file"]
         .await?;
     assert_eq!(chunk_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
 
+    // 4. Exact-limit response (body.len() == max_body_bytes) succeeds with 200 OK.
+    let exact_body = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"result":{{"pad":"{}"}}}}"#,
+        "x".repeat(468)
+    );
+    assert_eq!(exact_body.len(), 512);
+    let exact_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let exact_addr = exact_listener.local_addr()?;
+    let exact_body_clone = exact_body.clone();
+    let exact_handle = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = exact_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                exact_body_clone.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(exact_body_clone.as_bytes()).await;
+        }
+    });
+    let mut cfg4 = HttpProxyConfig::new(format!("http://{exact_addr}/rpc"));
+    cfg4.max_body_bytes = 512;
+    let proxy4_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy4_addr = proxy4_listener.local_addr()?;
+    let p4 = Arc::clone(&pipeline);
+    let v4 = Arc::clone(&verifier);
+    let proxy4_handle = tokio::spawn(async move {
+        let _ = run_http_jsonrpc_proxy(proxy4_listener, p4, v4, cfg4).await;
+    });
+    let exact_resp = client
+        .post(format!("http://{proxy4_addr}"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }))
+        .send()
+        .await?;
+    assert_eq!(exact_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(exact_resp.text().await?, exact_body);
+
+    // 5. False small Content-Length with extra trailing bytes > max_body_bytes cannot bypass limit.
+    let false_cl_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let false_cl_addr = false_cl_listener.local_addr()?;
+    let false_cl_handle = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = false_cl_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nTransfer-Encoding: chunked\r\n\r\n258\r\n",
+                )
+                .await;
+            let _ = sock.write_all(&vec![b'z'; 600]).await;
+            let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+        }
+    });
+    let mut cfg5 = HttpProxyConfig::new(format!("http://{false_cl_addr}/rpc"));
+    cfg5.max_body_bytes = 512;
+    let proxy5_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy5_addr = proxy5_listener.local_addr()?;
+    let p5 = Arc::clone(&pipeline);
+    let v5 = Arc::clone(&verifier);
+    let proxy5_handle = tokio::spawn(async move {
+        let _ = run_http_jsonrpc_proxy(proxy5_listener, p5, v5, cfg5).await;
+    });
+    let false_cl_resp = client
+        .post(format!("http://{proxy5_addr}"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {} }))
+        .send()
+        .await?;
+    assert_eq!(false_cl_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+    // 6. Upstream timeout returns 502 Bad Gateway.
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let slow_addr = slow_listener.local_addr()?;
+    let slow_handle = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = slow_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
+    let mut cfg6 = HttpProxyConfig::new(format!("http://{slow_addr}/rpc"));
+    cfg6.upstream_timeout_secs = 1;
+    let proxy6_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy6_addr = proxy6_listener.local_addr()?;
+    let proxy6_handle = tokio::spawn(async move {
+        let _ = run_http_jsonrpc_proxy(proxy6_listener, pipeline, verifier, cfg6).await;
+    });
+    let slow_resp = client
+        .post(format!("http://{proxy6_addr}"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {} }))
+        .send()
+        .await?;
+    assert_eq!(slow_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+
     proxy1_handle.abort();
     proxy2_handle.abort();
     proxy3_handle.abort();
+    proxy4_handle.abort();
+    proxy5_handle.abort();
+    proxy6_handle.abort();
     redir_handle.abort();
     big_handle.abort();
     chunk_handle.abort();
+    exact_handle.abort();
+    false_cl_handle.abort();
+    slow_handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_jsonrpc_proxy_enforces_non_loopback_opt_in_and_bearer_auth() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(&ws)?;
+    let policy_path = dir.path().join("policies.toml");
+    let audit_path = dir.path().join("http_auth_audit.jsonl");
+    fs::write(
+        &policy_path,
+        r#"
+[[rules]]
+type = "tool_list"
+id = "tools"
+allowlist = ["read_file"]
+"#,
+    )?;
+    let source = LocalTomlPolicySource::from_file(&policy_path)?;
+    let engine = PolicyEngine::from_source(&source, EvaluationStrategy::ShortCircuitOnDeny)?;
+    let sink: Arc<dyn AuditSink> = Arc::new(JsonlAuditSink::open(&audit_path, false)?);
+    let verifier = Arc::new(RuntimePathVerifier::new(std::slice::from_ref(&ws))?);
+    let pipeline = Arc::new(GuardPipeline::new(
+        engine,
+        sink,
+        Arc::new(SystemClock::new()),
+        None,
+    ));
+
+    let non_loopback: std::net::SocketAddr = "0.0.0.0:8080".parse()?;
+    let mut cfg = HttpProxyConfig::new("http://127.0.0.1:9999/rpc");
+    // 1. Non-loopback without opt-in is rejected.
+    assert!(validate_http_listener_security(non_loopback, &cfg).is_err());
+
+    // 2. Non-loopback with opt-in but no bearer token is rejected.
+    cfg.allow_non_loopback = true;
+    assert!(validate_http_listener_security(non_loopback, &cfg).is_err());
+
+    // 3. Non-loopback with opt-in AND bearer token is accepted.
+    cfg.auth_bearer_token = Some("super-secret-bearer".to_owned());
+    validate_http_listener_security(non_loopback, &cfg)?;
+
+    // 4. Live HTTP server rejects missing/invalid bearer token with 401 before forwarding.
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let upstream_app = Router::new()
+        .route("/rpc", post(mock_upstream_handler))
+        .with_state(UpstreamState {
+            received: Arc::clone(&received),
+        });
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream_listener.local_addr()?;
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app).await;
+    });
+
+    let mut auth_cfg = HttpProxyConfig::new(format!("http://{upstream_addr}/rpc"));
+    auth_cfg.auth_bearer_token = Some("super-secret-bearer".to_owned());
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy_addr = proxy_listener.local_addr()?;
+    let proxy_handle = tokio::spawn(async move {
+        let _ = run_http_jsonrpc_proxy(proxy_listener, pipeline, verifier, auth_cfg).await;
+    });
+
+    let client = reqwest::Client::new();
+    let url = format!("http://{proxy_addr}/");
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+
+    let no_auth = client.post(&url).json(&body).send().await?;
+    assert_eq!(no_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let bad_auth = client
+        .post(&url)
+        .header(reqwest::header::AUTHORIZATION, "Bearer wrong-token")
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(bad_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(received.lock().await.is_empty());
+
+    let ok_auth = client
+        .post(&url)
+        .header(reqwest::header::AUTHORIZATION, "Bearer super-secret-bearer")
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(ok_auth.status(), reqwest::StatusCode::OK);
+    assert_eq!(received.lock().await.len(), 1);
+
+    proxy_handle.abort();
+    upstream_handle.abort();
     Ok(())
 }

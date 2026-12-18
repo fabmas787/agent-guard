@@ -3,7 +3,7 @@ use std::fs;
 use agent_guard_audit::{AuditError, AuditSink, JsonlAuditSink, ReplayEngine};
 use agent_guard_core::{
     ActorContext, EvaluationStrategy, FixedClock, PolicyContext, PolicyEngine, RequestId,
-    ToolRequest,
+    ToolRequest, approval_channel,
 };
 use agent_guard_policies::{BudgetScope, RateBudgetConfig, RateBudgetRule, ToolListRule};
 use serde_json::json;
@@ -114,31 +114,37 @@ fn replay_engine_detects_policy_drift_and_rejects_tampered_logs()
 #[test]
 fn replay_engine_handles_approved_by_human_without_false_drift_or_double_budget()
 -> Result<(), Box<dyn std::error::Error>> {
-    use agent_guard_core::{ApprovalOutcome, ApprovalReceipt, Clock};
+    use agent_guard_core::{ApprovalOutcome, ApprovalVerifier, Clock};
 
     let dir = tempdir()?;
     let log_path = dir.path().join("approval_replay.jsonl");
     let sink = JsonlAuditSink::open(&log_path, false)?;
+    let (signer, verifier) = approval_channel(b"0123456789abcdef0123456789abcdef")?;
 
-    let make_engine = || -> Result<PolicyEngine, Box<dyn std::error::Error>> {
-        let mut budget_cfg = RateBudgetConfig::new("rate-limit", 10_000);
-        budget_cfg.max_calls_per_window = Some(2);
-        budget_cfg.scope = BudgetScope::PerActor;
-        let budget_rule = RateBudgetRule::from_config(budget_cfg)?;
-        let tools_rule = ToolListRule::new(
-            "tools",
-            &["read_file".to_owned()],
-            &[],
-            &["write_file".to_owned()],
-            true,
-        )?;
-        Ok(PolicyEngine::new(
-            vec![Box::new(budget_rule), Box::new(tools_rule)],
-            EvaluationStrategy::ShortCircuitOnDeny,
-        ))
-    };
+    let make_engine =
+        |v: Option<ApprovalVerifier>| -> Result<PolicyEngine, Box<dyn std::error::Error>> {
+            let mut budget_cfg = RateBudgetConfig::new("rate-limit", 10_000);
+            budget_cfg.max_calls_per_window = Some(2);
+            budget_cfg.scope = BudgetScope::PerActor;
+            let budget_rule = RateBudgetRule::from_config(budget_cfg)?;
+            let tools_rule = ToolListRule::new(
+                "tools",
+                &["read_file".to_owned()],
+                &[],
+                &["write_file".to_owned()],
+                true,
+            )?;
+            let mut engine = PolicyEngine::new(
+                vec![Box::new(budget_rule), Box::new(tools_rule)],
+                EvaluationStrategy::ShortCircuitOnDeny,
+            );
+            if let Some(ver) = v {
+                engine = engine.with_approval_verifier(ver);
+            }
+            Ok(engine)
+        };
 
-    let engine_live = make_engine()?;
+    let engine_live = make_engine(Some(verifier.clone()))?;
     let clock = FixedClock::new(1_000);
     let ctx = PolicyContext::new("prod");
 
@@ -156,15 +162,14 @@ fn replay_engine_handles_approved_by_human_without_false_drift_or_double_budget(
         .approval_challenge
         .ok_or("expected ApprovalChallenge")?;
     clock.advance_ns(100);
-    let receipt = ApprovalReceipt {
-        request_id: write_req.id.clone(),
-        canonical_digest: challenge.canonical_digest().to_owned(),
-        approver: "operator".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: clock.now_ns(),
-    };
+    let receipt = signer.sign(
+        &challenge,
+        "operator",
+        ApprovalOutcome::Approved,
+        clock.now_ns(),
+    )?;
     let (_permit, approval_trace) =
-        engine_live.issue_approved_permit(&write_req, &ctx, challenge, &receipt, &clock)?;
+        engine_live.issue_approved_permit(&write_req, &ctx, &challenge, &receipt, &clock)?;
     sink.append(&approval_trace)?;
 
     // 2nd budget call must still be allowed (approval trace must not double-count budget).
@@ -180,11 +185,19 @@ fn replay_engine_handles_approved_by_human_without_false_drift_or_double_budget(
     sink.append(&eval2.trace)?;
     sink.flush()?;
 
-    // Replay with fresh engine -> 3/3 matched, 0 drifts.
-    let report = ReplayEngine::replay_jsonl_file(&make_engine()?, &log_path)?;
+    // Replay with fresh engine + verifier -> 3/3 matched, 0 drifts.
+    let report = ReplayEngine::replay_jsonl_file(&make_engine(Some(verifier))?, &log_path)?;
     assert_eq!(report.total_entries, 3);
     assert_eq!(report.matched, 3);
     assert!(report.is_clean());
+
+    // Replay WITHOUT verifier must NOT accept ApprovedByHuman -> drifts starting at entry 1.
+    let unverified_report = ReplayEngine::replay_jsonl_file(&make_engine(None)?, &log_path)?;
+    assert!(!unverified_report.is_clean());
+    assert_eq!(
+        unverified_report.drifts.first().map(|d| d.sequence),
+        Some(1)
+    );
 
     // If `write_file` is moved to denylist, both RequireApproval and ApprovedByHuman drift.
     let stricter_engine = PolicyEngine::new(
@@ -207,15 +220,16 @@ fn replay_engine_handles_approved_by_human_without_false_drift_or_double_budget(
 fn replay_engine_handles_closure_traces_without_double_budget()
 -> Result<(), Box<dyn std::error::Error>> {
     use agent_guard_core::{
-        ApprovalOutcome, ApprovalReceipt, Clock, DecisionKind, ExecutionTrace, PolicyDecision,
+        ApprovalOutcome, ApprovalVerifier, Clock, DecisionKind, ExecutionTrace, PolicyDecision,
         ReasonCode, TRACE_SCHEMA_VERSION,
     };
 
     let dir = tempdir()?;
     let log_path = dir.path().join("closure_replay.jsonl");
     let sink = JsonlAuditSink::open(&log_path, false)?;
+    let (signer, verifier) = approval_channel(b"0123456789abcdef0123456789abcdef")?;
 
-    let make_engine = || -> Result<PolicyEngine, Box<dyn std::error::Error>> {
+    let make_engine = |v: ApprovalVerifier| -> Result<PolicyEngine, Box<dyn std::error::Error>> {
         let mut budget_cfg = RateBudgetConfig::new("rate-limit", 10_000);
         budget_cfg.max_calls_per_window = Some(3);
         budget_cfg.scope = BudgetScope::PerActor;
@@ -230,10 +244,11 @@ fn replay_engine_handles_closure_traces_without_double_budget()
         Ok(PolicyEngine::new(
             vec![Box::new(budget_rule), Box::new(tools_rule)],
             EvaluationStrategy::ShortCircuitOnDeny,
-        ))
+        )
+        .with_approval_verifier(v))
     };
 
-    let engine_live = make_engine()?;
+    let engine_live = make_engine(verifier.clone())?;
     let clock = FixedClock::new(1_000);
     let ctx = PolicyContext::new("prod");
 
@@ -262,6 +277,7 @@ fn replay_engine_handles_closure_traces_without_double_budget()
         },
         rule_hits: vec![],
         canonical_digest: eval1.trace.canonical_digest,
+        approval_evidence: None,
     };
     sink.append(&denied_closure)?;
 
@@ -291,6 +307,7 @@ fn replay_engine_handles_closure_traces_without_double_budget()
         },
         rule_hits: vec![],
         canonical_digest: eval2.trace.canonical_digest,
+        approval_evidence: None,
     };
     sink.append(&blocked_closure)?;
 
@@ -310,15 +327,14 @@ fn replay_engine_handles_closure_traces_without_double_budget()
         .approval_challenge
         .ok_or("expected ApprovalChallenge")?;
     clock.advance_ns(50);
-    let receipt = ApprovalReceipt {
-        request_id: req3.id.clone(),
-        canonical_digest: challenge.canonical_digest().to_owned(),
-        approver: "operator".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: clock.now_ns(),
-    };
+    let receipt = signer.sign(
+        &challenge,
+        "operator",
+        ApprovalOutcome::Approved,
+        clock.now_ns(),
+    )?;
     let (_permit, approval_trace) =
-        engine_live.issue_approved_permit(&req3, &ctx, challenge, &receipt, &clock)?;
+        engine_live.issue_approved_permit(&req3, &ctx, &challenge, &receipt, &clock)?;
     sink.append(&approval_trace)?;
 
     clock.advance_ns(50);
@@ -335,12 +351,13 @@ fn replay_engine_handles_closure_traces_without_double_budget()
         },
         rule_hits: vec![],
         canonical_digest: eval3.trace.canonical_digest,
+        approval_evidence: None,
     };
     sink.append(&approved_blocked_closure)?;
     sink.flush()?;
 
     // Replay with a fresh engine (max 3 calls): all 7 entries must match with 0 drifts.
-    let report = ReplayEngine::replay_jsonl_file(&make_engine()?, &log_path)?;
+    let report = ReplayEngine::replay_jsonl_file(&make_engine(verifier)?, &log_path)?;
     assert_eq!(report.total_entries, 7);
     assert_eq!(report.matched, 7);
     assert!(report.is_clean(), "expected clean replay: {report:?}");
@@ -392,6 +409,7 @@ fn replay_engine_detects_drift_for_orphan_and_duplicate_closure_traces()
             },
             rule_hits: vec![],
             canonical_digest: digest,
+            approval_evidence: None,
         };
         sink.append(&trace)?;
         sink.flush()?;
@@ -428,6 +446,7 @@ fn replay_engine_detects_drift_for_orphan_and_duplicate_closure_traces()
             },
             rule_hits: vec![],
             canonical_digest: digest,
+            approval_evidence: None,
         };
         sink.append(&trace)?;
         sink.flush()?;
@@ -467,6 +486,7 @@ fn replay_engine_detects_drift_for_orphan_and_duplicate_closure_traces()
             },
             rule_hits: vec![],
             canonical_digest: eval.trace.canonical_digest,
+            approval_evidence: None,
         };
         sink.append(&closure)?;
         sink.append(&closure)?;

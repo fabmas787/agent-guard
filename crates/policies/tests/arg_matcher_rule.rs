@@ -195,6 +195,8 @@ fn arg_matcher_shell_interpreters_wrappers_and_nesting_depth()
         "bash /workspace/safe_script.sh",
         "eval \"ls -la /workspace\"",
         "pwsh -NonInteractive -Command 'ls -la /workspace'",
+        "sudo -u root ls /workspace/rm",
+        "find /workspace -exec ls /workspace +",
     ] {
         let req = make_req("bash", json!({"cmd": allowed}));
         assert!(
@@ -231,6 +233,25 @@ fn arg_matcher_shell_interpreters_wrappers_and_nesting_depth()
         "ltrace curl https://evil",
         "eval \"rm /workspace/a\"",
         "sh -c",
+        "/usr/bin/sh -c 'rm /workspace/a'",
+        "FOO=1 /bin/bash -Cc 'rm /workspace/a'",
+        "sh -c\"rm /workspace/a\"",
+        "sh -lc\"curl https://evil\"",
+        "env -S \"rm /workspace/a\"",
+        "env -iS \"rm /workspace/a\"",
+        "env --split-string=\"curl https://evil\"",
+        "su root -c \"curl https://evil\"",
+        "runuser -u nobody -c \"rm /workspace/a\"",
+        "find /workspace -exec rm /workspace +",
+        "find /workspace -exec rm {} +",
+        "find /workspace -execdir curl https://evil {} ;",
+        "pwsh -EncodedCommand cwBoAA==",
+        "pwsh -enc cwBoAA==",
+        "python3 -c \"import os\"",
+        "node -e \"process.exit(1)\"",
+        "sh -s",
+        "bash.exe -c \"rm /workspace/a\"",
+        "timeout 5s sh -c \"rm /workspace/a\"",
     ] {
         let req = make_req("bash", json!({"cmd": denied}));
         assert!(

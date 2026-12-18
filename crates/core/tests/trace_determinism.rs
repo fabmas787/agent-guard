@@ -1,7 +1,7 @@
 use agent_guard_core::{
     ActorContext, ApprovalOutcome, ApprovalReceipt, CanonicalJson, Clock, ExecutionTrace,
     FixedClock, PolicyContext, PolicyDecision, PolicyEngine, PolicyRule, ReasonCode, RequestId,
-    RuleVerdict, ToolRequest, sha256_canonical_json,
+    RuleVerdict, ToolRequest, approval_channel, sha256_canonical_json,
 };
 use sha2::{Digest, Sha256};
 
@@ -146,16 +146,35 @@ fn serde_round_trip_preserves_domain_models() -> Result<(), Box<dyn std::error::
     let decoded_decision: PolicyDecision = serde_json::from_str(&decision_json)?;
     assert_eq!(decoded_decision, outcome.decision);
 
-    let receipt = ApprovalReceipt {
-        request_id: RequestId::new("req-serde"),
-        canonical_digest: outcome.trace.canonical_digest,
-        approver: "reviewer".to_owned(),
-        outcome: ApprovalOutcome::Approved,
-        decided_at_ns: 778,
-    };
+    struct RequireApprovalRule;
+    impl PolicyRule for RequireApprovalRule {
+        fn id(&self) -> &str {
+            "req-approval"
+        }
+        fn evaluate(
+            &self,
+            _req: &ToolRequest,
+            _ctx: &PolicyContext,
+            _clock: &dyn Clock,
+        ) -> Result<RuleVerdict, agent_guard_core::CoreError> {
+            Ok(RuleVerdict::RequireApproval {
+                reason: "needs review".to_owned(),
+            })
+        }
+    }
+
+    let (signer, verifier) = approval_channel(b"0123456789abcdef0123456789abcdef")?;
+    let approval_engine = PolicyEngine::with_default_strategy(vec![Box::new(RequireApprovalRule)])
+        .with_approval_verifier(verifier.clone());
+    let challenge = approval_engine
+        .evaluate(&req, &ctx, &clock)?
+        .approval_challenge
+        .ok_or("expected ApprovalChallenge")?;
+    let receipt = signer.sign(&challenge, "reviewer", ApprovalOutcome::Approved, 778)?;
     let receipt_json = serde_json::to_string(&receipt)?;
     let decoded_receipt: ApprovalReceipt = serde_json::from_str(&receipt_json)?;
     assert_eq!(decoded_receipt, receipt);
+    verifier.verify_receipt(&decoded_receipt)?;
     assert_eq!(decoded_decision.reason_code, ReasonCode::AllowedByRule);
 
     for (code, expected_json) in [
