@@ -11,7 +11,6 @@ Architectural invariants and contribution rules are defined in [AGENTS.md](AGENT
 ## Prerequisites
 
 - **Rust 1.89+** (`edition = "2024"`, `rust-version = "1.89"` in [Cargo.toml](Cargo.toml))
-- **Python 3** (optional, only for running the Quickstart mock MCP server in [examples/mock_mcp_server.py](examples/mock_mcp_server.py))
 
 ---
 
@@ -28,43 +27,45 @@ Architectural invariants and contribution rules are defined in [AGENTS.md](AGENT
 
 ## Quickstart (First Success in 2 Minutes)
 
-Run `agent-guard` end-to-end against the included mock MCP STDIO server ([examples/mock_mcp_server.py](examples/mock_mcp_server.py)) and demo policy ([examples/quickstart_policies.toml](examples/quickstart_policies.toml)):
+Run `agent-guard` end-to-end with zero external runtimes using the demo policy ([examples/quickstart_policies.toml](examples/quickstart_policies.toml)) and a POSIX `sh` no-op child process (control files stored outside the workspace root):
 
-1. Create a demo workspace and build the proxy binary:
+1. Create a demo workspace, a private control directory (resolving canonical `DEMO_WS` so macOS `/tmp` → `/private/tmp` matches `allowed_roots`), and build the proxy binary:
 
 ```bash
-mkdir -p /tmp/agent-guard-demo
-printf 'hello from workspace\n' > /tmp/agent-guard-demo/hello.txt
-rm -f /tmp/agent-guard-demo/audit.jsonl
+mkdir -p /tmp/agent-guard-demo /tmp/agent-guard-demo-ctrl
+chmod 700 /tmp/agent-guard-demo-ctrl
+DEMO_WS="$(cd /tmp/agent-guard-demo && pwd -P)"
+printf 'hello from workspace\n' > "$DEMO_WS/hello.txt"
+rm -f /tmp/agent-guard-demo-ctrl/audit.jsonl
+sed "s|\"/tmp/agent-guard-demo\"|\"$DEMO_WS\"|g" examples/quickstart_policies.toml > /tmp/agent-guard-demo-ctrl/policies.toml
 cargo build -p agent-guard-proxy
 ```
 
-2. Send four JSON-RPC 2.0 requests (`tools/list`, an allowed `read_file`, a denied `rm_rf`, and a path-traversal `read_file` attempt) through `agent-guard` wrapping the mock MCP server:
+2. Send three JSON-RPC 2.0 `tools/call` requests (an allowed `read_file`, a denied `rm_rf`, and a path-traversal `read_file` attempt) through `agent-guard`:
 
 ```bash
 printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp/agent-guard-demo/hello.txt"}}}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rm_rf","arguments":{}}}' \
-  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp/agent-guard-demo/../../etc/passwd"}}}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"$DEMO_WS/hello.txt\"}}}" \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rm_rf","arguments":{}}}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"$DEMO_WS/../../etc/passwd\"}}}" \
 | ./target/debug/agent-guard proxy \
-    --policy examples/quickstart_policies.toml \
-    --audit /tmp/agent-guard-demo/audit.jsonl \
-    --workspace-root /tmp/agent-guard-demo \
-    --allowed-root /tmp/agent-guard-demo \
-    -- python3 "$PWD/examples/mock_mcp_server.py"
+    --policy /tmp/agent-guard-demo-ctrl/policies.toml \
+    --audit /tmp/agent-guard-demo-ctrl/audit.jsonl \
+    --workspace-root "$DEMO_WS" \
+    --allowed-root "$DEMO_WS" \
+    -- sh -c 'while IFS= read -r _; do :; done'
 ```
 
 Expected behavior:
-- `id: 1` (`tools/list`) and `id: 2` (`read_file` inside `/tmp/agent-guard-demo`) are forwarded to the mock server and return `"hello from workspace\n"`.
-- `id: 3` (`rm_rf`) and `id: 4` (`../../etc/passwd`) are blocked before reaching the child server with JSON-RPC error `-32001` (`"Tool call denied by agent-guard policy"`).
+- `id: 1` (`read_file` inside `$DEMO_WS`) executes locally inside `GuardedFsExecutor` (without forwarding to the child server) and returns `"hello from workspace\n"`.
+- `id: 2` (`rm_rf`) and `id: 3` (`../../etc/passwd`) are blocked before reaching the child server with JSON-RPC error `-32001` (`"Tool call denied by agent-guard policy"`).
 
 3. Verify and deterministically replay the recorded audit log:
 
 ```bash
 ./target/debug/agent-guard replay \
-  --policy examples/quickstart_policies.toml \
-  --audit /tmp/agent-guard-demo/audit.jsonl
+  --policy /tmp/agent-guard-demo-ctrl/policies.toml \
+  --audit /tmp/agent-guard-demo-ctrl/audit.jsonl
 ```
 
 Expected output:
@@ -82,20 +83,21 @@ For a self-contained offline workflow using synthetic `/tmp` data, a strict file
 ```bash
 mkdir -p /tmp/ag-offline-ctrl /tmp/ag-offline-ws
 chmod 700 /tmp/ag-offline-ctrl
-printf 'alpha\n' > /tmp/ag-offline-ws/notes.txt
+OFFLINE_WS="$(cd /tmp/ag-offline-ws && pwd -P)"
+printf 'alpha\n' > "$OFFLINE_WS/notes.txt"
 rm -f /tmp/ag-offline-ctrl/audit.jsonl /tmp/ag-offline-ctrl/audit.redacted.json
-sed 's|"/workspace"|"/tmp/ag-offline-ws"|g' examples/strict_mcp_filesystem_policies.toml > /tmp/ag-offline-ctrl/policies.toml
+sed "s|\"/workspace\"|\"$OFFLINE_WS\"|g" examples/strict_mcp_filesystem_policies.toml > /tmp/ag-offline-ctrl/policies.toml
 
 printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_text_file","arguments":{"path":"/tmp/ag-offline-ws/notes.txt"}}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/tmp/ag-offline-ws/notes.txt","content":"SECRET_TOKEN=sk-demo-12345"}}}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read_text_file\",\"arguments\":{\"path\":\"$OFFLINE_WS/notes.txt\"}}}" \
+  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"write_file\",\"arguments\":{\"path\":\"$OFFLINE_WS/notes.txt\",\"content\":\"SECRET_TOKEN=sk-demo-12345\"}}}" \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rm_rf","arguments":{}}}' \
 | ./target/debug/agent-guard proxy \
     --policy /tmp/ag-offline-ctrl/policies.toml \
     --audit /tmp/ag-offline-ctrl/audit.jsonl \
-    --workspace-root /tmp/ag-offline-ws \
-    --allowed-root /tmp/ag-offline-ws \
-    -- python3 "$PWD/examples/mock_mcp_server.py"
+    --workspace-root "$OFFLINE_WS" \
+    --allowed-root "$OFFLINE_WS" \
+    -- sh -c 'while IFS= read -r _; do :; done'
 
 ./target/debug/agent-guard replay \
   --policy /tmp/ag-offline-ctrl/policies.toml \
@@ -120,6 +122,8 @@ In this offline run, `read_text_file` (`id: 1`) executes locally inside `Guarded
 Any MCP STDIO client can wrap a downstream tool server by pointing the client's `command` to `agent-guard` and placing the downstream server command after `--`. Keep `allowed_roots` in your `policies.toml` aligned with `--workspace-root` and `--allowed-root` (see [examples/strict_mcp_filesystem_policies.toml](examples/strict_mcp_filesystem_policies.toml)).
 
 **Control-file placement:** Always store your policy file, audit log, HMAC key, checkpoint, approval socket, and approval token file **outside** the exposed workspace root—for example under `~/.config/agent-guard/` or `/var/lib/agent-guard/` with `0o700` directory permissions and `0o600` file permissions. Do not place `policies.toml`, `audit.jsonl`, or `hmac.key` inside `/workspace` or `${workspaceFolder}`. On macOS, keep `--approval-socket` under ~104 bytes (`sun_path` limit), such as `/tmp/ag-approval.sock`.
+
+**Graceful signal shutdown (`SIGTERM`/`SIGINT`):** Both `proxy` and `proxy-http` install `SIGTERM` and `SIGINT` handlers before starting the approval broker. On signal receipt, pending approvals fail closed immediately, the child MCP server is terminated within a bounded grace window, and `--approval-socket` / `--approval-token-file` undergo inode-verified `(dev, ino)` cleanup so desktop and IDE hosts (such as VS Code and Claude Desktop) can stop and restart servers without leaving stale token files on disk. Unclean crashes (`SIGKILL`) intentionally leave token files intact so startup refuses to overwrite unknown files.
 
 ### Claude Desktop & Cursor (`"mcpServers"` format)
 
@@ -187,8 +191,8 @@ VS Code (`settings.json` under `"mcp"` or `.vscode/mcp.json`) uses `"servers"` w
 * `crates/core` (`agent-guard-core`) — Domain models (`ToolRequest`, `PolicyDecision`, `ExecutionTrace`, `ExecutionOutcomeRecord`), `PolicyRule` and `PolicyEngine` traits, single-use `ExecutionPermit`, `ApprovalChallenge`/`ApprovalReceipt`, and extension traits (`PolicySource`, `ApprovalProvider`, `GuardedExecutor`). Kept free of I/O, network, and wall-clock dependencies for pure, deterministic testing.
 * `crates/policies` (`agent-guard-policies`) — Deterministic rules (`ToolListRule`, `ArgMatcherRule`, `PathTraversalGuardRule`, `RateBudgetRule`), shared 18-tool `fs_registry`, `DEFAULT_CONTROL_FILE_PATTERNS`, and `LocalTomlPolicySource` with static `inspect()` support (see [configs/policies.toml](configs/policies.toml) and [examples/strict_mcp_filesystem_policies.toml](examples/strict_mcp_filesystem_policies.toml)).
 * `crates/audit` (`agent-guard-audit`) — Append-only `JsonlAuditSink` (SHA-256 hash chain), optional `SqliteAuditSink` (`sqlite` feature, WAL mode + immutability triggers), redacted diagnostic export (`RedactedAuditExport`), `AuditSummary`, and deterministic `ReplayEngine` to re-evaluate recorded traces against policy rules.
-* `crates/proxy` (`agent-guard-proxy`) — `agent-guard` CLI binary orchestrating policy evaluation, handle-relative capability filesystem confinement (`GuardedFsExecutor` / `RuntimePathVerifier` / `ReservedPathMatcher`), HMAC-signed `TerminalApprovalProvider` and `LocalSocketApprovalBroker`, `doctor`/`explain` diagnostics, guarded MCP STDIO and optional HTTP JSON-RPC (`http` feature) proxying, and audit replay/summary/export.
-* `configs/`, `docs/`, & `examples/` — Example policy configurations ([configs/policies.toml](configs/policies.toml), [examples/strict_mcp_filesystem_policies.toml](examples/strict_mcp_filesystem_policies.toml)), migration guide ([docs/migration.md](docs/migration.md)), diagnostic fixtures ([examples/fixtures/](examples/fixtures/)), and Quickstart assets ([examples/quickstart_policies.toml](examples/quickstart_policies.toml), [examples/mock_mcp_server.py](examples/mock_mcp_server.py)).
+* `crates/proxy` (`agent-guard-proxy`) — `agent-guard` CLI binary orchestrating policy evaluation, handle-relative capability filesystem confinement (`GuardedFsExecutor` / `RuntimePathVerifier` / `ReservedPathMatcher`), HMAC-signed `TerminalApprovalProvider` and `LocalSocketApprovalBroker`, graceful `SIGTERM`/`SIGINT` lifecycle cleanup, `doctor`/`explain` diagnostics, guarded MCP STDIO and optional HTTP JSON-RPC (`http` feature) proxying, and audit replay/summary/export.
+* `configs/`, `docs/`, & `examples/` — Example policy configurations ([configs/policies.toml](configs/policies.toml), [examples/strict_mcp_filesystem_policies.toml](examples/strict_mcp_filesystem_policies.toml)), migration guide ([docs/migration.md](docs/migration.md)), diagnostic fixtures ([examples/fixtures/](examples/fixtures/)), Quickstart policy ([examples/quickstart_policies.toml](examples/quickstart_policies.toml)), and an optional mock STDIO server ([examples/mock_mcp_server.py](examples/mock_mcp_server.py)) for passthrough/`tools/list` demos.
 
 ---
 
@@ -196,14 +200,19 @@ VS Code (`settings.json` under `"mcp"` or `.vscode/mcp.json`) uses `"servers"` w
 
 ```bash
 cargo fmt --all -- --check
-cargo check --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 
-# Include optional SQLite audit and HTTP JSON-RPC transport features
-cargo check --workspace --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+# Default features
+cargo check --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+
+# Optional feature matrix (SQLite audit, HTTP JSON-RPC, and combined)
+cargo clippy --locked --workspace --all-targets --features sqlite -- -D warnings
+cargo test --locked --workspace --features sqlite
+cargo clippy --locked --workspace --all-targets --features http -- -D warnings
+cargo test --locked --workspace --features http
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
 ```
 
 ---
@@ -237,6 +246,8 @@ cargo run -p agent-guard-proxy --features http -- proxy-http \
 
 | Flag | Default | Description |
 | --- | --- | --- |
+| `--environment <ENV>` | `"local"` | Policy evaluation environment name recorded in evaluation context. |
+| `--agent-id <ID>` | `"mcp-client"` | Actor / agent identifier recorded in audit traces and rate-budget scopes. |
 | `--interactive-approval` | `false` | Prompt interactively on `/dev/tty` when a rule returns `RequireApproval`. |
 | `--approval-socket <PATH>` | unset | Bind a `0o600` Unix domain socket for headless out-of-band approvals (same-UID + token authenticated). |
 | `--approval-token-file <PATH>` | `<socket>.token` | File storing the `0o600` approval socket bearer token. |
@@ -303,7 +314,8 @@ agent-guard approvals deny --request-id <REQUEST_ID> --socket /tmp/ag-claude/a.s
 agent-guard replay \
   --policy ~/.config/agent-guard/policies.toml \
   --audit ~/.config/agent-guard/claude/audit.jsonl \
-  --hmac-key-file ~/.config/agent-guard/hmac.key
+  --hmac-key-file ~/.config/agent-guard/hmac.key \
+  --checkpoint ~/.config/agent-guard/claude/audit.checkpoint
 
 # Summarize operations, decisions, rules, and outcomes (JSON or human-readable)
 agent-guard audit summary --audit ~/.config/agent-guard/claude/audit.jsonl --json

@@ -58,7 +58,7 @@ If you store any additional custom control or secret files inside an allowed roo
 
 Desktop and IDE MCP clients (Claude Desktop, Cursor, VS Code) spawn `agent-guard proxy` without a controlling TTY, so `--interactive-approval` cannot prompt on `/dev/tty`. Instead, configure `--approval-socket` and `--approval-token-file` inside a private `0o700` directory per client instance, and pass a persistent `--hmac-key-file` so recorded human approvals can be verified later by `agent-guard replay` with `drifts=0` (running without `--hmac-key-file` uses an ephemeral key and emits a stderr warning).
 
-**Never share `--approval-socket` across concurrent proxy instances.** Each proxy refuses to overwrite an active socket on startup and uses inode-verified cleanup on exit. For example, give Claude Desktop `/tmp/ag-claude/a.sock` + `~/.config/agent-guard/claude/` and VS Code `/tmp/ag-vscode/a.sock` + `~/.config/agent-guard/vscode/`:
+**Never share `--approval-socket` across concurrent proxy instances.** Each proxy refuses to overwrite an active socket on startup and uses inode-verified cleanup on exit. On `v0.2.0+`, both `proxy` and `proxy-http` also handle `SIGTERM`/`SIGINT` gracefully—rejecting pending approvals fail-closed and removing the socket and token file with `(dev, ino)` verification on client stop/restart, while preserving fail-closed protection after `SIGKILL`. For example, give Claude Desktop `/tmp/ag-claude/a.sock` + `~/.config/agent-guard/claude/` and VS Code `/tmp/ag-vscode/a.sock` + `~/.config/agent-guard/vscode/`:
 
 ```bash
 mkdir -p /tmp/ag-claude ~/.config/agent-guard/claude

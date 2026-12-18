@@ -4,7 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
+| 0.2.x   | :white_check_mark: |
+| < 0.2.0 | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -43,7 +44,7 @@ When sharing logs for debugging or incident triage, generate a non-replayable di
 
 ### Unix Socket Approval Channel & macOS Same-User Trust Boundary
 
-When `--approval-socket <path>` is enabled for headless clients, `LocalSocketApprovalBroker` creates a Unix domain socket with `0o700` parent directory permissions, `0o600` socket and token file permissions, and refuses symlinks and non-socket/non-regular files at those paths. Each proxy instance requires its own private socket and token path: on startup, `LocalSocketApprovalBroker` probes any existing socket and refuses to start if an active proxy is already listening (recovering only stale dead sockets), and on exit it performs inode-verified `(dev, ino)` cleanup so one instance can never delete another instance's socket or token. Every client connection must pass both OS peer credential verification (`peer_cred().uid() == current_uid()`) and constant-time bearer token verification against the `0o600` token file. Before spawning the downstream MCP server, `agent-guard` scrubs `AGENT_GUARD_APPROVAL_*` environment variables from the child process environment so the downstream server cannot inherit approval credentials.
+When `--approval-socket <path>` is enabled for headless clients, `LocalSocketApprovalBroker` creates a Unix domain socket with `0o700` parent directory permissions, `0o600` socket and token file permissions, and refuses symlinks and non-socket/non-regular files at those paths. Each proxy instance requires its own private socket and token path: on startup, `LocalSocketApprovalBroker` probes any existing socket and refuses to start if an active proxy is already listening (recovering only stale dead sockets), and on exit it performs inode-verified `(dev, ino)` cleanup so one instance can never delete another instance's socket or token. Both `proxy` and `proxy-http` install `SIGTERM`/`SIGINT` handlers before starting `LocalSocketApprovalBroker`: on graceful termination, `LocalSocketApprovalBroker::shutdown()` immediately rejects pending approvals fail-closed (recording closure traces and outcomes) and lets `Drop` perform inode-verified `(dev, ino)` removal of the socket and token file, whereas unclean crashes (`SIGKILL`) intentionally leave the token file intact so startup refuses to overwrite unknown or foreign regular files. Every client connection must pass both OS peer credential verification (`peer_cred().uid() == current_uid()`) and constant-time bearer token verification against the `0o600` token file. Before spawning the downstream MCP server, `agent-guard` scrubs `AGENT_GUARD_APPROVAL_*` environment variables from the child process environment so the downstream server cannot inherit approval credentials.
 
 On macOS and other Unix hosts, the socket approval channel enforces a **same-user process trust boundary** (`uid` equality) rather than per-PID isolation. Any unsandboxed process running under the same local user account can read user-owned `0o600` token files or connect to user-owned `0o600` sockets unless separated by a distinct OS user or container/sandbox profile. Pending approvals also record file-state fingerprints (`FileStateFingerprint`) and verify them immediately before mutating execution, failing closed (`-32003`) if a target file was modified or created concurrently while waiting for human approval.
 
