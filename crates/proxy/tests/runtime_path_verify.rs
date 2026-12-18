@@ -103,8 +103,9 @@ fn runtime_verifier_handles_new_files_dangling_symlinks_relative_and_scope()
 fn runtime_verifier_blocks_percent_encoded_symlink_and_allows_encoded_spaces()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
-    let ws = dir.path().join("workspace");
-    let outside = dir.path().join("outside");
+    let root = fs::canonicalize(dir.path())?;
+    let ws = root.join("workspace");
+    let outside = root.join("outside");
     fs::create_dir_all(&ws)?;
     fs::create_dir_all(&outside)?;
     let canonical_ws = fs::canonicalize(&ws)?;
@@ -181,8 +182,9 @@ fn runtime_verifier_blocks_percent_encoded_symlink_and_allows_encoded_spaces()
 fn guarded_fs_executor_blocks_toctou_symlink_swap_and_strict_schema()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
-    let ws = dir.path().join("workspace");
-    let outside = dir.path().join("outside");
+    let root = fs::canonicalize(dir.path())?;
+    let ws = root.join("workspace");
+    let outside = root.join("outside");
     fs::create_dir_all(ws.join("sub"))?;
     fs::create_dir_all(&outside)?;
     let canonical_ws = fs::canonicalize(&ws)?;
@@ -261,7 +263,7 @@ fn guarded_fs_executor_blocks_toctou_symlink_swap_and_strict_schema()
     );
 
     // Symlinked allowed_root (`link_ws -> real_ws`) resolves cleanly via lexical + canonical root.
-    let link_ws = dir.path().join("link_ws");
+    let link_ws = root.join("link_ws");
     symlink(&canonical_ws, &link_ws)?;
     let hello_real = canonical_ws.join("hello.txt");
     fs::write(&hello_real, "ok-via-link")?;

@@ -46,16 +46,17 @@ async fn mock_upstream_handler(
 #[tokio::test]
 async fn http_jsonrpc_proxy_gates_tool_calls_and_replays_cleanly() -> anyhow::Result<()> {
     let dir = tempdir()?;
-    let ws = dir.path().join("workspace");
-    let outside = dir.path().join("outside");
+    let root = fs::canonicalize(dir.path())?;
+    let ws = root.join("workspace");
+    let outside = root.join("outside");
     fs::create_dir_all(&ws)?;
     fs::create_dir_all(&outside)?;
     fs::write(ws.join("hello.txt"), "hello world")?;
     fs::write(outside.join("secret.txt"), "top secret")?;
     symlink(outside.join("secret.txt"), ws.join("escape_link.txt"))?;
 
-    let policy_path = dir.path().join("policies.toml");
-    let audit_path = dir.path().join("http_audit.jsonl");
+    let policy_path = root.join("policies.toml");
+    let audit_path = root.join("http_audit.jsonl");
 
     let policy_toml = format!(
         r#"
@@ -299,11 +300,12 @@ allowed_roots = ["{}"]
 #[tokio::test]
 async fn http_jsonrpc_proxy_blocks_non_safe_mcp_methods_with_403() -> anyhow::Result<()> {
     let dir = tempdir()?;
-    let ws = dir.path().join("workspace");
+    let root = fs::canonicalize(dir.path())?;
+    let ws = root.join("workspace");
     fs::create_dir_all(&ws)?;
 
-    let policy_path = dir.path().join("policies.toml");
-    let audit_path = dir.path().join("http_mcp_audit.jsonl");
+    let policy_path = root.join("policies.toml");
+    let audit_path = root.join("http_mcp_audit.jsonl");
     fs::write(
         &policy_path,
         r#"
@@ -411,13 +413,14 @@ allowlist = ["read_file"]
 async fn http_jsonrpc_proxy_concurrent_rate_budget_has_no_clock_regression_or_replay_drift()
 -> anyhow::Result<()> {
     let dir = tempdir()?;
-    let ws = dir.path().join("workspace");
+    let root = fs::canonicalize(dir.path())?;
+    let ws = root.join("workspace");
     fs::create_dir_all(&ws)?;
     let file_path = ws.join("item.txt");
     fs::write(&file_path, "data")?;
 
-    let policy_path = dir.path().join("policies.toml");
-    let audit_path = dir.path().join("concurrent_budget_audit.jsonl");
+    let policy_path = root.join("policies.toml");
+    let audit_path = root.join("concurrent_budget_audit.jsonl");
     fs::write(
         &policy_path,
         format!(
@@ -547,11 +550,12 @@ async fn http_jsonrpc_proxy_does_not_follow_307_and_rejects_oversized_upstream_r
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = tempdir()?;
-    let ws = dir.path().join("workspace");
+    let root = fs::canonicalize(dir.path())?;
+    let ws = root.join("workspace");
     fs::create_dir_all(&ws)?;
 
-    let policy_path = dir.path().join("policies.toml");
-    let audit_path = dir.path().join("http_upstream_guard.jsonl");
+    let policy_path = root.join("policies.toml");
+    let audit_path = root.join("http_upstream_guard.jsonl");
     fs::write(
         &policy_path,
         r#"
@@ -835,10 +839,11 @@ allowlist = ["read_file"]
 #[tokio::test]
 async fn http_jsonrpc_proxy_enforces_non_loopback_opt_in_and_bearer_auth() -> anyhow::Result<()> {
     let dir = tempdir()?;
-    let ws = dir.path().join("workspace");
+    let root = fs::canonicalize(dir.path())?;
+    let ws = root.join("workspace");
     fs::create_dir_all(&ws)?;
-    let policy_path = dir.path().join("policies.toml");
-    let audit_path = dir.path().join("http_auth_audit.jsonl");
+    let policy_path = root.join("policies.toml");
+    let audit_path = root.join("http_auth_audit.jsonl");
     fs::write(
         &policy_path,
         r#"

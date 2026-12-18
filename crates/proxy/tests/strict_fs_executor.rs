@@ -325,7 +325,13 @@ fn all_18_tools_are_supported_and_happy_paths_work() -> Result<(), Box<dyn std::
         json!({"path": "alpha.txt"}),
     )?;
     let info_text = extract_text(&out).ok_or("missing text")?;
+    assert!(info_text.contains("size:"));
+    assert!(info_text.contains("modified:"));
+    assert!(info_text.contains("permissions:"));
     assert!(info_text.contains("isFile: true"));
+    assert!(info_text.contains("isDirectory: false"));
+    assert!(info_text.contains("isSymlink: false"));
+    assert!(info_text.contains("readonly:"));
 
     // 11. list_allowed_directories
     let out = eval_and_exec(&engine, &exec, &ctx, "list_allowed_directories", json!({}))?;
@@ -407,7 +413,13 @@ fn all_18_tools_are_supported_and_happy_paths_work() -> Result<(), Box<dyn std::
             "dryRun": true
         }),
     )?;
-    assert!(extract_text(&dry).ok_or("missing text")?.contains("dryRun"));
+    let dry_text = extract_text(&dry).ok_or("missing text")?;
+    assert!(dry_text.contains("dryRun"));
+    assert!(dry_text.contains("--- a/"));
+    assert!(dry_text.contains("+++ b/"));
+    assert!(dry_text.contains("@@ "));
+    assert!(dry_text.contains("-"));
+    assert!(dry_text.contains("+"));
     assert_eq!(
         fs::read_to_string(canonical_ws.join("sub/nested/note.txt"))?,
         "hello world"
